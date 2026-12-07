@@ -220,6 +220,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-api_analytics}
       POSTGRES_USER: ${POSTGRES_USER:-api_analytics}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_locally}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     networks: [iapi-net]
 
@@ -242,7 +244,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-api_analytics}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_locally}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      ML_MODEL_DIR: /app/models
+      ML_MODEL_DIR: /app/app/models
     networks: [iapi-net]
 
   dashboard-service:

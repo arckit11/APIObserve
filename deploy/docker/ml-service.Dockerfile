@@ -23,7 +23,7 @@ COPY ml-service/tests ./tests
 RUN pip install --upgrade pip && pip install -e .
 
 RUN mkdir -p /app/models
-ENV ML_MODEL_DIR=/app/models
+ENV ML_MODEL_DIR=/app/app/models
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
