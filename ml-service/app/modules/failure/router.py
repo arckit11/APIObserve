@@ -1,12 +1,20 @@
 """Module 2 — failure prediction (XGBoost Classifier)."""
 from datetime import UTC, datetime
 
+import numpy as np
 from fastapi import APIRouter, HTTPException
 
-from app.features import SPEC, engineer_row
+from app.features import SPEC, engineer_row, to_model_input
 from app.kafka import publish_prediction
-from app.schemas import FailurePredictionRequest, FailurePredictionResponse
+from app.modules.failure.train import FAILURE_MIN_CONSECUTIVE, is_bad_window
+from app.schemas import (
+    FailurePredictionRequest,
+    FailurePredictionResponse,
+    FeatureContribution,
+)
 from app.training import registry
+
+TOP_K_CONTRIBUTIONS = 5
 
 router = APIRouter(prefix="/predict", tags=["failure"])
 
@@ -38,9 +46,52 @@ def _heuristic_probability(history: list) -> float:
     return min(1.0, 0.5 * err + 0.5 * p99_breaches)
 
 
+def ongoing_failure(history: list) -> bool:
+    """True when the latest FAILURE_MIN_CONSECUTIVE windows already meet the
+    failure definition — the service is failing now, not "about to"."""
+    recent = history[-FAILURE_MIN_CONSECUTIVE:]
+    if len(recent) < FAILURE_MIN_CONSECUTIVE:
+        return False
+    bad = is_bad_window(
+        [s.response_time_p99 for s in recent], [s.error_rate for s in recent]
+    )
+    return bool(bad.all())
+
+
+def _shap_contributions(
+    model, X: np.ndarray, feature_cols: list[str]  # noqa: N803
+) -> list[FeatureContribution]:
+    """Per-prediction SHAP values (log-odds units; positive pushes toward failure)."""
+    try:
+        from xgboost import DMatrix
+
+        contribs = model.get_booster().predict(DMatrix(X), pred_contribs=True)[0]
+    except Exception:
+        return []
+    pairs = zip(feature_cols, contribs[: len(feature_cols)].tolist(), strict=False)
+    top = sorted(pairs, key=lambda x: -abs(x[1]))[:TOP_K_CONTRIBUTIONS]
+    return [FeatureContribution(feature=name, contribution=float(v)) for name, v in top]
+
+
 @router.post("/failure", response_model=FailurePredictionResponse)
 async def predict_failure(req: FailurePredictionRequest) -> FailurePredictionResponse:
     bundle = registry.get("failure")
+
+    if ongoing_failure(req.history):
+        resp = FailurePredictionResponse(
+            service_id=req.service_id,
+            failure_probability=1.0,
+            risk_level="critical",
+            horizon_minutes=30,
+            contributing_features=[
+                FeatureContribution(feature="ongoing_failure", contribution=1.0)
+            ],
+            model_version=bundle["meta"]["version"] if bundle else "stub-0.0.0",
+            model_mode="trained" if bundle else "heuristic",
+            generated_at=datetime.now(UTC),
+        )
+        publish_prediction("failure", req.service_id, resp.model_dump(mode="json"))
+        return resp
 
     if bundle is None:
         probability = _heuristic_probability(req.history)
@@ -74,22 +125,10 @@ async def predict_failure(req: FailurePredictionRequest) -> FailurePredictionRes
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    X = bundle["scaler"].transform(row.values)
+    X = to_model_input(row, bundle["feature_cols"], bundle["scaler"])
     probability = float(bundle["model"].predict_proba(X)[0, 1])
     threshold = float(bundle["meta"]["hyperparams"].get("decision_threshold", 0.5))
-
-    # Best-effort per-feature contributions via feature importances.
-    booster = bundle["model"]
-    fmap = getattr(booster, "feature_importances_", None)
-    contributions = []
-    if fmap is not None:
-        pairs = sorted(
-            zip(bundle["feature_cols"], fmap.tolist(), strict=False),
-            key=lambda x: -x[1],
-        )[:5]
-        contributions = [
-            {"feature": name, "contribution": float(imp)} for name, imp in pairs
-        ]
+    contributions = _shap_contributions(bundle["model"], X, bundle["feature_cols"])
 
     resp = FailurePredictionResponse(
         service_id=req.service_id,

@@ -29,7 +29,7 @@ Kafka's at-least-once delivery can be handled with idempotent writes.
 | `api-logs-dlq` | 1 | Metrics Collector | — (manual triage) | Raw event + `error` |
 | `metrics` | 3 | Analytics | Dashboard, ML | `MetricPayload` |
 | `alerts` | 3 | Analytics | Dashboard | `AlertPayload` |
-| `predictions` | 3 | ML Service | Dashboard | `PredictionPayload` |
+| `predictions` | 3 | ML Service | Metrics Collector (persists to `predictions`, dedup on `event_id`) | `PredictionPayload` |
 | `service-health` | 1 | ML Service | Dashboard | `HealthPayload` |
 
 ### `api-logs` → `ApiLogPayload`

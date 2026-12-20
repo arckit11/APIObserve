@@ -60,10 +60,16 @@ kafka:
     api-logs: ${KAFKA_TOPIC_API_LOGS:api-logs}
 
 management:
+  # Actuator requests are not routed, so JwtAuthFilter never sees them —
+  # expose only harmless read endpoints. The `gateway` endpoint in particular
+  # must stay off: it accepts POSTs that create/refresh routes.
   endpoints:
     web:
       exposure:
-        include: health,info,metrics,gateway
+        include: health,info
+  endpoint:
+    gateway:
+      enabled: false
 
 gateway:
   registry-url: ${REGISTRY_URL:http://${REGISTRY_HOST:registry-service}:${PORT_REGISTRY:8082}}

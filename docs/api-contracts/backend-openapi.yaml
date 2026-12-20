@@ -48,7 +48,12 @@ paths:
     post:
       tags: [auth]
       security: []
-      summary: Refresh access token
+      summary: Refresh access token (rotates the refresh token)
+      description: >
+        Refresh tokens are single-use. The presented token is revoked and a
+        new pair is returned. Presenting an already-revoked token is treated
+        as theft: every live refresh token of that user is revoked and 401 is
+        returned.
       requestBody:
         required: true
         content:
@@ -65,6 +70,24 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/TokenPair" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      security: []
+      summary: Revoke a refresh token
+      description: Idempotent — unknown, invalid or already-revoked tokens also return 204.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        "204": { description: Revoked }
 
   # ─── Registry ─────────────────────────────────────────────
   /registry/services:
@@ -183,6 +206,61 @@ paths:
                 type: array
                 items: { $ref: "#/components/schemas/MetricAggregate" }
 
+  /analytics/alerts:
+    post:
+      tags: [analytics]
+      summary: Open a manual alert (ADMIN or DEVELOPER)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service_id, triggering_metric, severity, message]
+              properties:
+                service_id: { type: string, format: uuid }
+                triggering_metric: { type: string, enum: [latency, error_rate, availability] }
+                severity: { type: string, enum: [low, medium, high, critical] }
+                message: { type: string }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+        "400": { description: Invalid field }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /analytics/alerts/{id}:
+    patch:
+      tags: [analytics]
+      summary: Triage an alert (ADMIN or DEVELOPER)
+      description: >
+        Sets the operator-assessed priority and/or closes the alert. An
+        operator priority is stored with metadata.priority_source = operator
+        and is used as a training label by the ML alert prioritizer.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                priority: { type: string, enum: [low, medium, high, critical] }
+                closed: { type: boolean }
+      responses:
+        "200": { description: Updated }
+        "400": { description: Nothing to update / invalid priority }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   # ─── Dashboard ────────────────────────────────────────────
   /dashboard/health:
     get:
@@ -212,6 +290,13 @@ paths:
     get:
       tags: [dashboard]
       summary: Prioritised alerts list
+      description: >
+        Open alerts (id, service_id, service_name, triggering_metric, severity,
+        priority, message, opened_at, alert_frequency_24h) each enriched with
+        `ml_priority` from POST /alerts/prioritize. The ML context is derived
+        from live data: alert count in the preceding 24h, current health
+        score, latest cached failure risk, payment/auth service name, and the
+        UTC hour the alert opened.
       responses:
         "200":
           description: OK
@@ -331,3 +416,11 @@ components:
         response_time_p99: { type: number }
         error_rate: { type: number, minimum: 0, maximum: 1 }
         success_rate: { type: number, minimum: 0, maximum: 1 }
+        cpu_usage_pct:
+          type: number
+          nullable: true
+          description: Host CPU % for the window; null when no resource agent reports.
+        memory_usage_pct:
+          type: number
+          nullable: true
+          description: Host memory % for the window; null when no resource agent reports.

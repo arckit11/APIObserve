@@ -1236,3 +1236,13 @@ td.mono {
     display: none;
   }
 }
+
+/* Alert triage select (operator priority feedback) */
+.triage-select {
+  background: var(--surface-2, #1f2937);
+  color: inherit;
+  border: 1px solid var(--border, #374151);
+  border-radius: 6px;
+  font-size: 11px;
+  padding: 3px 6px;
+}

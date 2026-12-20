@@ -9,9 +9,10 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 
-from app.features import SPEC, engineer_row
+from app.features import SPEC, engineer_row, to_model_input
 from app.kafka import publish_prediction
-from app.schemas import TrafficPredictionRequest, TrafficPredictionResponse
+from app.modules.traffic.train import apply_interval
+from app.schemas import ConfidenceInterval, TrafficPredictionRequest, TrafficPredictionResponse
 from app.training import registry
 
 router = APIRouter(prefix="/predict", tags=["traffic"])
@@ -25,11 +26,13 @@ async def predict_traffic(req: TrafficPredictionRequest) -> TrafficPredictionRes
         predicted_rpm: float,
         version: str,
         model_mode: Literal["trained", "heuristic"] = "trained",
+        interval: ConfidenceInterval | None = None,
     ) -> TrafficPredictionResponse:
         r = TrafficPredictionResponse(
             service_id=req.service_id,
             horizon_minutes=req.horizon_minutes,
             predicted_rpm=max(0.0, predicted_rpm),
+            confidence_interval=interval,
             model_version=version,
             model_mode=model_mode,
             generated_at=datetime.now(UTC),
@@ -65,6 +68,11 @@ async def predict_traffic(req: TrafficPredictionRequest) -> TrafficPredictionRes
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    X = bundle["scaler"].transform(row.values)
+    X = to_model_input(row, bundle["feature_cols"], bundle["scaler"])
     prediction = float(models[key].predict(X)[0])
-    return _resp(prediction, bundle["meta"]["version"], model_mode="trained")
+    interval = None
+    q = bundle["meta"].get("intervals", {}).get(key)
+    if q is not None:
+        lower, upper = apply_interval(prediction, q[0], q[1])
+        interval = ConfidenceInterval(lower=lower, upper=upper)
+    return _resp(prediction, bundle["meta"]["version"], model_mode="trained", interval=interval)

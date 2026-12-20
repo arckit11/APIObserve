@@ -1,0 +1,20 @@
+# Keep the build context small: Docker images build from source/artifacts
+# below, never from local virtualenvs or build outputs.
+.git
+**/venv
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+**/*.egg-info
+**/target
+**/node_modules
+.agent
+.gsd
+.gemini
+docs/demo-guide.pdf
+synthetic-data/out
+out
+*.log
+.env

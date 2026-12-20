@@ -15,7 +15,7 @@ ML modules have ground-truth labels to evaluate against.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from uuid import UUID
 
 import numpy as np
@@ -97,12 +97,31 @@ class FailureEpisode:
     duration_minutes: int = 15
     error_rate_floor: float = 0.15      # forces error_rate >= 15%
     p99_floor_ms: float = 2500.0        # forces P99 >= 2.5s
+    # Sub-threshold degradation ramp before onset (0 = abrupt failure).
+    # Real outages are usually preceded by creeping latency / errors /
+    # resource pressure; without this the "predict failure 30 min ahead"
+    # task has no learnable signal at all.
+    precursor_minutes: int = 0
+
+
+@dataclass
+class TransientSpike:
+    """A short threshold breach that self-resolves (GC pause, cold cache,
+    brief dependency hiccup). Opens an alert that closes within minutes —
+    the "auto-resolved" case the alert prioritizer must learn to rank low."""
+
+    service_id: UUID
+    start: datetime
+    duration_minutes: int
+    p99_ms: float
+    error_rate: float
 
 
 @dataclass
 class InjectionPlan:
     anomalies: list[AnomalyEpisode] = field(default_factory=list)
     failures: list[FailureEpisode] = field(default_factory=list)
+    transients: list[TransientSpike] = field(default_factory=list)
 
 
 def default_injection_plan(
@@ -112,6 +131,8 @@ def default_injection_plan(
     seed: int,
     anomaly_rate_per_day: float = 1.0,
     failure_rate_per_day: float = 0.6,
+    precursor_probability: float = 0.7,
+    transient_rate_per_day: float = 1.5,
 ) -> InjectionPlan:
     """Generate a plausible mix of anomalies and failures over the window.
 
@@ -121,6 +142,11 @@ def default_injection_plan(
     positives to lift recall into the 0.5+ range without sacrificing precision.
     """
     rng = np.random.default_rng(seed)
+    # Separate stream so adding precursors does not shift the timing of
+    # anomalies / failures generated for a given seed.
+    precursor_rng = np.random.default_rng(seed + 1)
+    # Likewise for failure severity and transient spikes.
+    extra_rng = np.random.default_rng(seed + 2)
     plan = InjectionPlan()
 
     for prof in profiles:
@@ -144,6 +170,28 @@ def default_injection_plan(
                     service_id=prof.service_id,
                     start=start + timedelta(minutes=offset_min),
                     duration_minutes=int(rng.integers(10, 25)),
+                    precursor_minutes=(
+                        int(precursor_rng.integers(10, 31))
+                        if precursor_rng.random() < precursor_probability
+                        else 0
+                    ),
+                    # Outages differ in severity: most are degradations,
+                    # some are hard outages (>20% errors or P99 > 4s).
+                    error_rate_floor=float(extra_rng.uniform(0.12, 0.40)),
+                    p99_floor_ms=float(extra_rng.uniform(2200.0, 6000.0)),
+                )
+            )
+
+        n_transient = extra_rng.poisson(transient_rate_per_day * days)
+        for _ in range(n_transient):
+            latency_spike = extra_rng.random() < 0.6
+            plan.transients.append(
+                TransientSpike(
+                    service_id=prof.service_id,
+                    start=start + timedelta(minutes=int(extra_rng.integers(0, days * 24 * 60))),
+                    duration_minutes=int(extra_rng.integers(1, 5)),
+                    p99_ms=float(extra_rng.uniform(2100.0, 3500.0)) if latency_spike else 0.0,
+                    error_rate=0.0 if latency_spike else float(extra_rng.uniform(0.11, 0.25)),
                 )
             )
 
@@ -235,6 +283,23 @@ def simulate_service(
         cpu_usage[idx_start:idx_end] = np.maximum(cpu_usage[idx_start:idx_end], 75.0)
         is_anomaly[idx_start:idx_end] = True
 
+    # ─── Layer transient spikes ───────────────────────────────
+    for ep in plan.transients:
+        if ep.service_id != prof.service_id:
+            continue
+        idx_start = int((ep.start - start).total_seconds() // 60)
+        if idx_start < 0 or idx_start >= total_minutes:
+            continue
+        idx_end = min(total_minutes, idx_start + ep.duration_minutes)
+        if ep.p99_ms > 0:
+            latency_p99[idx_start:idx_end] = np.maximum(latency_p99[idx_start:idx_end], ep.p99_ms)
+            latency_p95[idx_start:idx_end] = np.maximum(
+                latency_p95[idx_start:idx_end], ep.p99_ms * 0.6
+            )
+        if ep.error_rate > 0:
+            error_rate[idx_start:idx_end] = np.maximum(error_rate[idx_start:idx_end], ep.error_rate)
+        is_anomaly[idx_start:idx_end] = True
+
     # ─── Layer failure episodes ───────────────────────────────
     for ep in plan.failures:
         if ep.service_id != prof.service_id:
@@ -243,6 +308,21 @@ def simulate_service(
         if idx_start < 0 or idx_start >= total_minutes:
             continue
         idx_end = min(total_minutes, idx_start + ep.duration_minutes)
+
+        # Precursor: linear ramp that stays below the failure thresholds
+        # (P99 x<=2.5 of a <=310ms baseline, +<=6pp errors, +<=20pp CPU).
+        if ep.precursor_minutes > 0:
+            pre_start = max(0, idx_start - ep.precursor_minutes)
+            n = idx_start - pre_start
+            if n > 0:
+                ramp = np.linspace(1.0 / n, 1.0, n)
+                sl = slice(pre_start, idx_start)
+                latency_mean[sl] *= 1.0 + 0.8 * ramp
+                latency_p95[sl] *= 1.0 + 1.2 * ramp
+                latency_p99[sl] *= 1.0 + 1.5 * ramp
+                error_rate[sl] = error_rate[sl] + 0.06 * ramp
+                cpu_usage[sl] = cpu_usage[sl] + 20.0 * ramp
+
         error_rate[idx_start:idx_end] = np.maximum(
             error_rate[idx_start:idx_end], ep.error_rate_floor
         )

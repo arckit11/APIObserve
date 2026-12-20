@@ -53,10 +53,18 @@ public class MlClient {
         return rest.postForObject(baseUrl + path, req, Map.class);
     }
 
+    /**
+     * @param trafficStability 0..1 stability signal, or {@code null} when
+     *                         unknown (the ML side then excludes it).
+     */
     @CircuitBreaker(name = "ml-service", fallbackMethod = "healthFallback")
-    public Map<String, Object> healthScore(UUID serviceId, Map<String, Object> snapshot) {
-        Map<String, Object> resp = post("/score/health",
-                Map.of("service_id", serviceId.toString(), "snapshot", snapshot));
+    public Map<String, Object> healthScore(UUID serviceId, Map<String, Object> snapshot,
+                                           Double trafficStability) {
+        Map<String, Object> body = new java.util.HashMap<>();
+        body.put("service_id", serviceId.toString());
+        body.put("snapshot", snapshot);
+        if (trafficStability != null) body.put("traffic_stability", trafficStability);
+        Map<String, Object> resp = post("/score/health", body);
         cache("health", serviceId, resp);
         return resp;
     }
@@ -99,7 +107,8 @@ public class MlClient {
     }
 
     // ─── Circuit-breaker fallbacks — return last cached value ───────────
-    public Map<String, Object> healthFallback(UUID serviceId, Map<String, Object> snapshot, Throwable t) {
+    public Map<String, Object> healthFallback(UUID serviceId, Map<String, Object> snapshot,
+                                              Double trafficStability, Throwable t) {
         return cached("health", serviceId, t);
     }
 
@@ -124,6 +133,21 @@ public class MlClient {
             redis.opsForValue().set(key, json, java.time.Duration.ofMinutes(5));
         } catch (Exception ignored) {
             // Cache write is best-effort; the primary response was fine.
+        }
+    }
+
+    /**
+     * Last successful prediction for (module, service) from the Redis cache,
+     * or {@code null}. Never calls the ML service.
+     */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> lastPrediction(String module, UUID serviceId) {
+        try {
+            String json = redis.opsForValue().get("ml:last:" + module + ":" + serviceId);
+            return json == null ? null
+                    : new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
+        } catch (Exception e) {
+            return null;
         }
     }
 

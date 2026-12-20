@@ -48,6 +48,8 @@ class Settings(BaseSettings):
 
     # Retraining
     training_cron: str = Field("0 3 * * *", alias="ML_TRAINING_SCHEDULE_CRON")
+    # Record each training run in Postgres ml_model_results (best effort).
+    record_training_runs: bool = Field(True, alias="ML_RECORD_TRAINING_RUNS")
 
     # Direct-Postgres reads during Phase 3. Analytics HTTP endpoint replaces
     # these in Phase 4.

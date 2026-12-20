@@ -13,9 +13,10 @@ import javax.crypto.SecretKey;
 import org.springframework.stereotype.Component;
 
 /**
- * Issues and parses JWTs. Kept intentionally small — no session state, no
- * refresh-token revocation list yet (deferred). Both Auth Service and any
- * validating service share the same secret via {@link JwtProperties}.
+ * Issues and parses JWTs. Stateless: refresh tokens carry a {@code jti}
+ * which the Auth Service tracks in {@code refresh_tokens} for rotation and
+ * revocation. Both Auth Service and any validating service share the same
+ * secret via {@link JwtProperties}.
  */
 @Component
 public class JwtService {
@@ -37,12 +38,17 @@ public class JwtService {
 
     public String issueAccessToken(UUID userId, String username, List<String> roles) {
         return build(userId, username, roles, "access",
-                Duration.ofSeconds(props.accessTtlSeconds()));
+                Duration.ofSeconds(props.accessTtlSeconds()), UUID.randomUUID());
     }
 
     public String issueRefreshToken(UUID userId, String username) {
+        return issueRefreshToken(userId, username, UUID.randomUUID());
+    }
+
+    /** Refresh token with an explicit {@code jti} so the issuer can track/revoke it. */
+    public String issueRefreshToken(UUID userId, String username, UUID jti) {
         return build(userId, username, List.of(), "refresh",
-                Duration.ofSeconds(props.refreshTtlSeconds()));
+                Duration.ofSeconds(props.refreshTtlSeconds()), jti);
     }
 
     public Claims parse(String token) {
@@ -55,9 +61,10 @@ public class JwtService {
     }
 
     private String build(UUID userId, String username, List<String> roles,
-                         String tokenType, Duration ttl) {
+                         String tokenType, Duration ttl, UUID jti) {
         Instant now = Instant.now();
         return Jwts.builder()
+                .id(jti.toString())
                 .subject(userId.toString())
                 .issuer(props.issuer())
                 .issuedAt(Date.from(now))

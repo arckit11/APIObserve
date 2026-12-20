@@ -350,6 +350,11 @@ components:
         predicted_rpm: { type: number }
         confidence_interval:
           type: object
+          nullable: true
+          description: >
+            90% prediction interval (split-conformal, calibrated on held-out
+            validation data). Null in heuristic mode or for models trained
+            before intervals were added.
           properties:
             lower: { type: number }
             upper: { type: number }
@@ -384,7 +389,13 @@ components:
           example: 30
         contributing_features:
           type: array
-          description: Top-k SHAP-style contributions (best effort).
+          description: >
+            Top-5 per-prediction SHAP values for the trained model, ordered by
+            absolute magnitude. Units are log-odds; positive values push toward
+            failure, negative values away from it. When the latest 5 windows
+            already breach the failure definition, a single
+            {feature: ongoing_failure, contribution: 1} entry is returned with
+            failure_probability = 1 and risk_level = critical.
           items:
             type: object
             properties:
@@ -428,9 +439,12 @@ components:
         traffic_stability:
           type: number
           nullable: true
+          minimum: 0
+          maximum: 1
           description: >
-            Normalised traffic stability signal (0..1). If null, derived
-            from history variance server-side when available.
+            Normalised traffic stability signal (0..1), e.g. 1 - CV of the
+            last hour's request counts. If null the signal is excluded and
+            the remaining weights renormalised.
 
     HealthScoreResponse:
       type: object
@@ -449,8 +463,8 @@ components:
           properties:
             error:   { type: number, description: normalised inverted error rate }
             latency: { type: number, description: normalised inverted P99 latency }
-            traffic: { type: number, description: traffic stability }
-            resource: { type: number, description: normalised inverted resource usage }
+            traffic: { type: number, nullable: true, description: "traffic stability; null = not provided, excluded from score" }
+            resource: { type: number, nullable: true, description: "normalised inverted resource usage; null = no cpu/memory telemetry, excluded from score" }
         generated_at: { type: string, format: date-time }
 
     # ─── Module 5: Alert Prioritization ────────────────────────

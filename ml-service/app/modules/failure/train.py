@@ -1,13 +1,29 @@
 """Train the Failure Prediction module.
 
-Target: will the service experience a failure event within the next 30 minutes?
+Target: will a failure episode START within the next 30 minutes?
 
 Failure definition (paper §IV-C): P99 latency > 2s OR error rate > 10% for
-5+ consecutive one-minute windows. Positive labels tag the 30-minute
-window PRECEDING each identified failure episode.
+5+ consecutive one-minute windows. The episode *onset* is the first window
+of such a run.
 
-XGBoost Classifier with ``scale_pos_weight`` = |neg| / |pos| to handle the
-heavy class imbalance introduced by rare failure events.
+Labelling
+---------
+- Positive: a healthy row whose timestamp is within LOOKAHEAD_MIN minutes
+  before an onset.
+- Rows *inside* a failure episode are dropped from training and evaluation:
+  "will a failure start soon?" is undefined while one is ongoing, and keeping
+  them lets the model score well by detecting the current failure instead of
+  forecasting it. Inference handles ongoing failures with an explicit rule
+  (see ``ongoing_failure`` in the router).
+
+Evaluation
+----------
+Chronological split: fit (68%) → validation (12%) → test (20%). The
+recall-weighted decision threshold is tuned on validation only; test
+metrics are reported at that threshold, so they are an unbiased estimate.
+
+XGBoost Classifier with ``scale_pos_weight`` = sqrt(|neg| / |pos|) to handle
+the class imbalance introduced by rare failure events.
 """
 from __future__ import annotations
 
@@ -17,6 +33,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import (
     f1_score,
+    fbeta_score,
     precision_score,
     recall_score,
     roc_auc_score,
@@ -24,7 +41,14 @@ from sklearn.metrics import (
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 
-from app.features import FEATURE_COLUMNS, build_feature_frame
+from app.features import (
+    FEATURE_COLUMNS,
+    RESOURCE_COLUMNS,
+    build_feature_frame,
+    impute_with_train_means,
+    required_columns,
+    utc_datetime64,
+)
 from app.training import registry
 
 FAILURE_P99_MS = 2000.0
@@ -33,73 +57,111 @@ FAILURE_MIN_CONSECUTIVE = 5
 # 30-min lead-up aligned with API schema horizon_minutes=30
 LOOKAHEAD_MIN = 30
 
+TEST_FRAC = 0.20
+VAL_FRAC_OF_TRAIN = 0.15
+THRESHOLD_GRID = np.round(np.arange(0.05, 0.951, 0.05), 2)
 
-def _label_failures(df: pd.DataFrame) -> pd.Series:
-    """Label each row with 1 if a failure episode starts within the next 30 min.
 
-    A failure episode starts at the first row of a 5-consecutive-window run
-    where P99 > 2s or error_rate > 10%.
-    """
-    df = df.sort_values(["service_id", "window_start"]).reset_index(drop=True)
-    is_bad = (df["response_time_p99"] > FAILURE_P99_MS) | (
-        df["error_rate"] > FAILURE_ERROR_RATE
+def is_bad_window(p99: np.ndarray | pd.Series, error_rate: np.ndarray | pd.Series) -> np.ndarray:
+    return (np.asarray(p99, dtype=float) > FAILURE_P99_MS) | (
+        np.asarray(error_rate, dtype=float) > FAILURE_ERROR_RATE
     )
 
-    # Detect failure episode starts per service.
-    labels = np.zeros(len(df), dtype=int)
-    for service_id, group in df.groupby("service_id", sort=False):
-        idx = group.index.to_numpy()
-        bad = is_bad.loc[idx].to_numpy()
 
-        # Rolling sum: is there a 5-window bad streak starting here?
-        streak_starts = np.zeros(len(bad), dtype=bool)
-        for i in range(len(bad) - FAILURE_MIN_CONSECUTIVE + 1):
-            if bad[i : i + FAILURE_MIN_CONSECUTIVE].all():
-                streak_starts[i] = True
-
-        # Mark the LOOKAHEAD_MIN preceding rows as positive.
-        for i in np.where(streak_starts)[0]:
-            lo = max(0, i - LOOKAHEAD_MIN)
-            labels[idx[lo:i]] = 1
-
-    return pd.Series(labels, index=df.index, name="failure_target")
+def _episode_mask(bad: np.ndarray) -> np.ndarray:
+    """True for rows that belong to a run of >= FAILURE_MIN_CONSECUTIVE bad rows."""
+    if len(bad) == 0:
+        return bad.astype(bool)
+    run_id = np.concatenate([[0], np.cumsum(bad[1:] != bad[:-1])])
+    run_len = np.bincount(run_id)[run_id]
+    return bad & (run_len >= FAILURE_MIN_CONSECUTIVE)
 
 
-def _chronological_split(df: pd.DataFrame, test_frac: float = 0.2) -> tuple[pd.DataFrame, pd.DataFrame]:
+def label_failures(df: pd.DataFrame) -> pd.DataFrame:
+    """Return ``failure_target`` and ``in_failure`` columns aligned to ``df.index``.
+
+    ``df`` must contain service_id, window_start, response_time_p99 and
+    error_rate. Rows need not be sorted.
+    """
+    target = pd.Series(0, index=df.index, dtype=int, name="failure_target")
+    in_failure = pd.Series(False, index=df.index, dtype=bool, name="in_failure")
+    lookahead = np.timedelta64(LOOKAHEAD_MIN, "m")
+
+    for _, group in df.groupby("service_id", sort=False):
+        group = group.sort_values("window_start")
+        ts = utc_datetime64(group["window_start"])
+        bad = is_bad_window(group["response_time_p99"], group["error_rate"])
+        episode = _episode_mask(bad)
+        onset = episode & ~np.concatenate([[False], episode[:-1]])
+
+        onset_ts = ts[onset]
+        if len(onset_ts):
+            # Next onset strictly after each row.
+            nxt = np.searchsorted(onset_ts, ts, side="right")
+            has_next = nxt < len(onset_ts)
+            delta = np.full(len(ts), np.timedelta64(10**9, "m"), dtype="timedelta64[m]")
+            delta[has_next] = (onset_ts[nxt[has_next]] - ts[has_next]).astype("timedelta64[m]")
+            positive = has_next & (delta <= lookahead) & ~episode
+            target.loc[group.index] = positive.astype(int)
+        in_failure.loc[group.index] = episode
+
+    return pd.DataFrame({"failure_target": target, "in_failure": in_failure})
+
+
+def _chronological_split(df: pd.DataFrame, test_frac: float) -> tuple[pd.DataFrame, pd.DataFrame]:
     df = df.sort_values("window_start").reset_index(drop=True)
     cut = int(len(df) * (1.0 - test_frac))
-    return df.iloc[:cut], df.iloc[cut:]
+    return df.iloc[:cut].copy(), df.iloc[cut:].copy()
+
+
+def _tune_threshold(y: np.ndarray, proba: np.ndarray) -> float:
+    """Pick the threshold maximising F1.5 (recall-weighted, paper §IV-C)."""
+    if y.sum() == 0:
+        return 0.5
+    best_threshold, best_score = 0.5, -1.0
+    for t in THRESHOLD_GRID:
+        preds = (proba >= t).astype(int)
+        if preds.sum() == 0:
+            continue
+        score = fbeta_score(y, preds, beta=1.5, zero_division=0)
+        if score > best_score:
+            best_score, best_threshold = score, float(t)
+    return best_threshold
 
 
 def train(df: pd.DataFrame, model_dir: Path) -> dict:
     engineered = build_feature_frame(df)
-    engineered["failure_target"] = _label_failures(engineered)
-    engineered = engineered.dropna(subset=FEATURE_COLUMNS).reset_index(drop=True)
+    engineered = engineered.join(label_failures(engineered))
 
-    if engineered["failure_target"].sum() < 10:
-        # Not enough positives to train meaningfully; still emit a fitted
-        # model so downstream code doesn't need to special-case its absence.
-        n_pos = int(engineered["failure_target"].sum())
-        # Fall through — XGBoost will still fit, just poorly.
-        # Log the issue via the returned metrics so ops can see it.
+    n_in_failure = int(engineered["in_failure"].sum())
+    engineered = engineered[~engineered["in_failure"]]
+    engineered = engineered.dropna(subset=required_columns(FEATURE_COLUMNS)).reset_index(drop=True)
+    if engineered.empty:
+        raise RuntimeError(
+            "No usable rows after feature engineering. Extend the history "
+            "window (--days) so that lag_24h features are populated."
+        )
 
-    train_df, test_df = _chronological_split(engineered)
-    X_train = train_df[FEATURE_COLUMNS].values
-    X_test = test_df[FEATURE_COLUMNS].values
-    y_train = train_df["failure_target"].values
-    y_test = test_df["failure_target"].values
+    train_full, test_df = _chronological_split(engineered, TEST_FRAC)
+    fit_df, val_df = _chronological_split(train_full, VAL_FRAC_OF_TRAIN)
+    impute_with_train_means(fit_df, [val_df, test_df], RESOURCE_COLUMNS)
+
+    X_fit = fit_df[FEATURE_COLUMNS].to_numpy(dtype=float)
+    X_val = val_df[FEATURE_COLUMNS].to_numpy(dtype=float)
+    X_test = test_df[FEATURE_COLUMNS].to_numpy(dtype=float)
+    y_fit = fit_df["failure_target"].to_numpy()
+    y_val = val_df["failure_target"].to_numpy()
+    y_test = test_df["failure_target"].to_numpy()
 
     scaler = StandardScaler()
-    X_train_s = scaler.fit_transform(X_train)
+    X_fit_s = scaler.fit_transform(X_fit)
+    X_val_s = scaler.transform(X_val)
     X_test_s = scaler.transform(X_test)
 
-    n_pos = max(1, int(y_train.sum()))
-    n_neg = max(1, int(len(y_train) - n_pos))
-    # Full inverse-frequency weighting (n_neg/n_pos, ~50 with the tuned data)
-    # produced very low precision — the classifier over-predicts everywhere.
-    # We use the square root of the inverse ratio which is standard practice
-    # for moderately imbalanced tabular data and preserves calibrated
-    # probabilities that the threshold sweep can exploit.
+    n_pos = max(1, int(y_fit.sum()))
+    n_neg = max(1, int(len(y_fit) - n_pos))
+    # Full inverse-frequency weighting over-predicts badly; sqrt of the ratio
+    # keeps probabilities usable for threshold tuning.
     scale_pos_weight = float(np.sqrt(n_neg / n_pos))
 
     hyperparams = dict(
@@ -118,36 +180,27 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
         random_state=42,
     )
     model = XGBClassifier(**hyperparams)
-    model.fit(X_train_s, y_train)
+    model.fit(X_fit_s, y_fit)
 
-    # Recall is the primary optimisation target (paper §IV-C: missed failures
-    # cost more than spurious alerts). Sweep thresholds on the test split and
-    # pick the one that maximises F1.5 — a recall-weighted F-beta score.
-    proba = model.predict_proba(X_test_s)[:, 1]
-    best_threshold = 0.5
-    best_score = -1.0
-    from sklearn.metrics import fbeta_score
-    for t in np.linspace(0.05, 0.6, 12):
-        p = (proba >= t).astype(int)
-        if p.sum() == 0:
-            continue
-        score = fbeta_score(y_test, p, beta=1.5, zero_division=0)
-        if score > best_score:
-            best_score, best_threshold = score, float(t)
-    preds = (proba >= best_threshold).astype(int)
+    threshold = _tune_threshold(y_val, model.predict_proba(X_val_s)[:, 1])
+
+    proba_test = model.predict_proba(X_test_s)[:, 1]
+    preds = (proba_test >= threshold).astype(int)
 
     metrics: dict[str, float] = {
-        "n_positives_train": float(n_pos),
+        "n_positives_train": float(int(y_fit.sum())),
+        "n_positives_val": float(int(y_val.sum())),
         "n_positives_test": float(int(y_test.sum())),
-        "threshold": best_threshold,
+        "n_rows_excluded_in_failure": float(n_in_failure),
+        "threshold": threshold,
         "precision": float(precision_score(y_test, preds, zero_division=0)),
         "recall": float(recall_score(y_test, preds, zero_division=0)),
         "f1": float(f1_score(y_test, preds, zero_division=0)),
     }
-    # Pack the threshold with the model so inference uses the tuned cutoff.
-    hyperparams["decision_threshold"] = best_threshold
     if len(np.unique(y_test)) > 1:
-        metrics["roc_auc"] = float(roc_auc_score(y_test, proba))
+        metrics["roc_auc"] = float(roc_auc_score(y_test, proba_test))
+    # Pack the threshold with the model so inference uses the tuned cutoff.
+    hyperparams["decision_threshold"] = threshold
 
     meta = registry.save(
         module="failure",
@@ -156,7 +209,7 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
         feature_cols=FEATURE_COLUMNS,
         metrics=metrics,
         hyperparams=hyperparams,
-        training_rows=len(train_df),
+        training_rows=len(fit_df),
         algorithm="xgboost.XGBClassifier",
         model_dir=model_dir,
     )

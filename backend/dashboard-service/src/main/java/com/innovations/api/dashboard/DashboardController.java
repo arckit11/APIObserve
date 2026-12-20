@@ -1,6 +1,7 @@
 package com.innovations.api.dashboard;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -33,11 +34,21 @@ public class DashboardController {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> m : latest) {
             UUID sid = UUID.fromString((String) m.get("service_id"));
-            Map<String, Object> snapshot = toSnapshot(m, sid);
-            Map<String, Object> score = ml.healthScore(sid, snapshot);
+            Map<String, Object> score = scoreHealth(sid, m);
             out.add(Map.of("service_id", sid, "metrics", m, "health", score));
         }
         return out;
+    }
+
+    /** Health score using the last hour of traffic for the stability signal. */
+    private Map<String, Object> scoreHealth(UUID sid, Map<String, Object> latestRow) {
+        Double stability;
+        try {
+            stability = DashboardSignals.trafficStability(analytics.history(sid, 1));
+        } catch (Exception e) {
+            stability = null; // signal unavailable — ML excludes it from the score
+        }
+        return ml.healthScore(sid, toSnapshot(latestRow, sid), stability);
     }
 
     /** Traffic tile — current vs forecast RPM at 15/60 min. */
@@ -90,18 +101,29 @@ public class DashboardController {
     @GetMapping("/alerts")
     public List<Map<String, Object>> alerts() {
         List<Map<String, Object>> open = analytics.alerts();
+        if (open == null || open.isEmpty()) return List.of();
+
+        Map<UUID, Map<String, Object>> latestBySid = new java.util.HashMap<>();
+        for (Map<String, Object> m : analytics.latest()) {
+            latestBySid.put(UUID.fromString(String.valueOf(m.get("service_id"))), m);
+        }
+        Map<UUID, Double> healthBySid = new java.util.HashMap<>();
+
         List<Map<String, Object>> out = new ArrayList<>();
-        int hour = java.time.OffsetDateTime.now(java.time.ZoneOffset.UTC).getHour();
         for (Map<String, Object> a : open) {
-            Map<String, Object> ctx = Map.of(
-                    "service_id", String.valueOf(a.get("service_id")),
-                    "triggering_metric", String.valueOf(a.get("triggering_metric")),
-                    "hour_of_day", hour,
-                    "alert_frequency_24h", 0,
-                    "current_health_score", 60.0,
-                    "failure_prediction_active", "critical".equals(a.get("severity")),
-                    "service_is_payment_or_auth", false
-            );
+            UUID sid = UUID.fromString(String.valueOf(a.get("service_id")));
+            Map<String, Object> ctx = new java.util.LinkedHashMap<>();
+            ctx.put("service_id", sid.toString());
+            ctx.put("triggering_metric", String.valueOf(a.get("triggering_metric")));
+            ctx.put("hour_of_day", DashboardSignals.hourOf(a.get("opened_at")));
+            ctx.put("alert_frequency_24h", a.get("alert_frequency_24h") instanceof Number n ? n.intValue() : 0);
+            Double health = healthBySid.computeIfAbsent(sid, id -> currentHealthScore(id, latestBySid.get(id)));
+            if (health != null) ctx.put("current_health_score", health);
+            ctx.put("failure_prediction_active",
+                    DashboardSignals.isHighRisk(ml.lastPrediction("failure", sid)));
+            ctx.put("service_is_payment_or_auth",
+                    DashboardSignals.isPaymentOrAuth((String) a.get("service_name")));
+
             Map<String, Object> priority = ml.prioritize(String.valueOf(a.get("id")), ctx);
             java.util.LinkedHashMap<String, Object> row = new java.util.LinkedHashMap<>(a);
             row.put("ml_priority", priority);
@@ -110,9 +132,16 @@ public class DashboardController {
         return out;
     }
 
+    /** Current health score, or {@code null} if unknown (no metrics / ML stale without cache). */
+    private Double currentHealthScore(UUID sid, Map<String, Object> latestRow) {
+        if (latestRow == null) return null;
+        Object score = scoreHealth(sid, latestRow).get("score");
+        return score instanceof Number n ? n.doubleValue() : null;
+    }
+
     // ─── Adapters: metric-row → ML MetricSnapshot ──────────────────────
-    private static Map<String, Object> toSnapshot(Map<String, Object> row, UUID sid) {
-        return Map.of(
+    static Map<String, Object> toSnapshot(Map<String, Object> row, UUID sid) {
+        Map<String, Object> snap = new HashMap<>(Map.of(
                 "service_id", sid.toString(),
                 "timestamp", row.get("window_start"),
                 "request_count", row.getOrDefault("request_count", 0),
@@ -120,7 +149,15 @@ public class DashboardController {
                 "response_time_p95", row.getOrDefault("response_time_p95", 0),
                 "response_time_p99", row.getOrDefault("response_time_p99", 0),
                 "error_rate", row.getOrDefault("error_rate", 0.0)
-        );
+        ));
+        // Resource telemetry is optional: absent → ML imputes it (anomaly/failure)
+        // or drops the resource component from the health score.
+        for (String k : new String[] {"cpu_usage_pct", "memory_usage_pct"}) {
+            if (row.get(k) instanceof Number n) {
+                snap.put(k, n.doubleValue());
+            }
+        }
+        return snap;
     }
 
     private static List<Map<String, Object>> toSnapshotList(List<Map<String, Object>> rows, UUID sid) {

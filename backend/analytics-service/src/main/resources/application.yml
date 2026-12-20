@@ -22,6 +22,13 @@ server:
 analytics:
   # Sliding-window sizes computed by the aggregation job.
   windows: [1m, 5m, 1h]
+  partitions:
+    months-ahead: ${ANALYTICS_PARTITION_MONTHS_AHEAD:3}
+  retention:
+    # ML predictions persisted by metrics-collector; older rows are pruned daily.
+    predictions-days: ${PREDICTIONS_RETENTION_DAYS:30}
+    # Raw api_logs (already aggregated into metrics); pruned hourly.
+    api-logs-hours: ${API_LOGS_RETENTION_HOURS:72}
   cache:
     latest-ttl-seconds: 30
     active-services-ttl-seconds: 300

@@ -11,13 +11,12 @@ if [ "$ACTION" = "clear" ]; then
 elif [ "$ACTION" = "seed" ]; then
   echo "Seeding live alerts for presentation..."
   docker compose exec -T postgres psql -U api_analytics -d api_analytics <<'SQL'
-INSERT INTO alerts (id, service_id, triggering_metric, severity, priority, message, opened_at, closed_at)
+INSERT INTO alerts (id, service_id, triggering_metric, severity, message, opened_at, closed_at)
 VALUES 
 (
   gen_random_uuid(),
   '11111111-1111-1111-1111-111111111111',
   'latency',
-  'critical',
   'critical',
   'P99 latency 4,820 ms exceeds threshold 2,000 ms (Payments Gateway)',
   NOW(),
@@ -28,7 +27,6 @@ VALUES
   '33333333-3333-3333-3333-333333333333',
   'error_rate',
   'high',
-  'high',
   'Error rate 24.5% exceeds threshold 10.0% (Orders Service 503)',
   NOW(),
   NULL
@@ -37,7 +35,6 @@ VALUES
   gen_random_uuid(),
   '22222222-2222-2222-2222-222222222222',
   'availability',
-  'medium',
   'medium',
   'Inventory service heartbeat delayed > 15s',
   NOW(),

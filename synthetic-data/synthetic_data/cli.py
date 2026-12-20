@@ -5,6 +5,7 @@ Examples
     synth generate --days 30
     synth generate --days 7 --seed 1 --out csv --path out/metrics.csv
     synth clear --since 2026-01-01
+    synth stream --bootstrap localhost:29093       # live api-log events to Kafka
 """
 from __future__ import annotations
 
@@ -129,6 +130,33 @@ def clear(
     with psycopg.connect(settings.dsn) as conn:
         removed = clear_synthetic_metrics(conn, since_dt)
     console.print(f"[green]✓[/] Removed [bold]{removed:,}[/] synthetic metric rows")
+
+
+@app.command()
+def stream(
+    bootstrap: str = typer.Option(
+        "localhost:29093", envvar="KAFKA_BOOTSTRAP_SERVERS", help="Kafka bootstrap servers."
+    ),
+    topic: str = typer.Option("api-logs", envvar="KAFKA_TOPIC_API_LOGS", help="api-logs topic."),
+    fault_rate: float = typer.Option(
+        1.0, envvar="SIM_FAULT_RATE",
+        help="Multiplier on episode rates (1 = training rates: per service per day "
+             "1 anomaly, 0.6 failures, 1.5 transients). 0 disables faults.",
+    ),
+    backfill_hours: int = typer.Option(
+        48, envvar="SIM_BACKFILL_HOURS",
+        help="On start, fill missed 1-minute windows up to this far back (0 = off).",
+    ),
+    seed: int | None = typer.Option(None, envvar="SIM_SEED", help="RNG seed (default: random)."),
+) -> None:
+    """Publish live per-request api-log events for the synthetic services."""
+    import logging
+
+    from synthetic_data.stream import run
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    run(bootstrap, topic, settings.dsn, fault_rate=fault_rate,
+        backfill_hours=backfill_hours, seed=seed)
 
 
 if __name__ == "__main__":

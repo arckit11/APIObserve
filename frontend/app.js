@@ -3,6 +3,7 @@
 
 const state = {
   token: sessionStorage.getItem('iapi_token') || null,
+  refreshToken: sessionStorage.getItem('iapi_refresh') || null,
   gatewayUrl: sessionStorage.getItem('iapi_gw') || 'http://localhost:8080',
   autoSyncSeconds: 10,
   timerInterval: null,
@@ -97,13 +98,60 @@ function setStatus(text, kind = '') {
 }
 
 // ─── API Client ───────────────────────────────────────────────
-async function api(path) {
-  const url = `${state.gatewayUrl}${path}`;
+async function request(method, path, body, retried = false) {
   const headers = { Accept: 'application/json' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
-  const res = await fetch(url, { headers });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText} on ${path}`);
-  return res.json();
+  const res = await fetch(`${state.gatewayUrl}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  // Access tokens are short-lived: refresh once (rotating the refresh token) and retry.
+  if (res.status === 401 && !retried && (await refreshSession())) {
+    return request(method, path, body, true);
+  }
+  if (!res.ok) {
+    let detail = '';
+    try { detail = (await res.json()).detail || ''; } catch (_) { /* no body */ }
+    throw new Error(`${res.status} ${res.statusText} on ${path}${detail ? ` — ${detail}` : ''}`);
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+const api = (path) => request('GET', path);
+
+function storeTokens(data) {
+  state.token = data.access_token;
+  state.refreshToken = data.refresh_token;
+  sessionStorage.setItem('iapi_token', state.token);
+  sessionStorage.setItem('iapi_refresh', state.refreshToken);
+}
+
+async function refreshSession() {
+  if (!state.refreshToken) return false;
+  try {
+    const res = await fetch(`${state.gatewayUrl}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: state.refreshToken }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    storeTokens(await res.json());
+    return true;
+  } catch (_) {
+    clearSession();
+    updateAuthUI(false);
+    showToast('Session expired — please sign in again', 'err');
+    return false;
+  }
+}
+
+function clearSession() {
+  state.token = null;
+  state.refreshToken = null;
+  sessionStorage.removeItem('iapi_token');
+  sessionStorage.removeItem('iapi_refresh');
 }
 
 // ─── Authentication ───────────────────────────────────────────
@@ -118,9 +166,7 @@ async function login() {
       body: JSON.stringify({ username, password }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-    const data = await res.json();
-    state.token = data.access_token;
-    sessionStorage.setItem('iapi_token', state.token);
+    storeTokens(await res.json());
     updateAuthUI(true, username);
     showToast(`Signed in successfully as ${username}`, 'ok');
     await refreshAll();
@@ -131,8 +177,15 @@ async function login() {
 }
 
 function logout() {
-  state.token = null;
-  sessionStorage.removeItem('iapi_token');
+  // Revoke the refresh token server-side (best effort), then drop local state.
+  if (state.refreshToken) {
+    fetch(`${state.gatewayUrl}/auth/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: state.refreshToken }),
+    }).catch(() => {});
+  }
+  clearSession();
   updateAuthUI(false);
   setStatus('Signed out', '');
   showToast('Signed out of session', 'info');
@@ -410,7 +463,18 @@ async function loadTraffic() {
           )
         ),
         el('td', { class: 'num' }, fmt(curr)),
-        el('td', { class: 'num' }, fc != null ? fmt(fc) : el('span', { class: 'badge badge-subtle' }, 'Warming up')),
+        el('td', { class: 'num' },
+          fc != null
+            ? el('div', {},
+                fmt(fc),
+                row.forecast?.confidence_interval
+                  ? el('div', {
+                      class: 'mono',
+                      style: 'font-size: 10px; color: var(--text-muted)',
+                      title: '90% prediction interval (calibrated on held-out data)',
+                    }, `90%: ${fmt(row.forecast.confidence_interval.lower)}–${fmt(row.forecast.confidence_interval.upper)}`)
+                  : null)
+            : el('span', { class: 'badge badge-subtle' }, 'Warming up')),
         el('td', { class: 'num' },
           delta != null
             ? el('span', { class: sparkClass }, `${sparkIcon} ${fmt(Math.abs(delta))} RPM`)
@@ -593,17 +657,33 @@ function showFeatureModal(serviceName, features, riskLevel) {
         'No external feature contributions flagged. Operating within baseline statistical variance.'
       )
     );
+  } else if (features.length === 1 && features[0].feature === 'ongoing_failure') {
+    content.append(
+      el('p', {},
+        'The latest windows already breach the failure definition (P99 > 2s or error rate > 10% ' +
+        'for 5+ consecutive minutes). This service is failing now.'
+      )
+    );
   } else {
+    // Per-prediction SHAP values in log-odds: positive raises failure risk,
+    // negative lowers it. Bars are scaled to the largest magnitude shown.
+    const maxAbs = Math.max(...features.map((f) => Math.abs(f.contribution || 0)), 1e-9);
     features.forEach((feat) => {
-      const weight = Math.round((feat.contribution || 0) * 100);
+      const v = feat.contribution || 0;
+      const width = Math.round((Math.abs(v) / maxAbs) * 100);
+      const raises = v > 0;
       content.append(
         el('div', { class: 'contrib-bar-row' },
           el('div', { class: 'contrib-label' },
             el('span', { style: 'font-weight: 600; color: #fff' }, feat.feature),
-            el('span', { class: 'mono' }, `${weight}% weight`)
+            el('span', { class: 'mono' },
+              `${raises ? '+' : '−'}${Math.abs(v).toFixed(3)} ${raises ? '↑ risk' : '↓ risk'}`)
           ),
           el('div', { class: 'contrib-track' },
-            el('div', { class: 'contrib-fill', style: `width: ${Math.max(4, weight)}%` })
+            el('div', {
+              class: 'contrib-fill',
+              style: `width: ${Math.max(4, width)}%; background: ${raises ? 'var(--critical)' : 'var(--ok)'}`,
+            })
           )
         )
       );
@@ -637,7 +717,8 @@ async function loadAlerts() {
         el('th', {}, 'Trigger Metric'),
         el('th', {}, 'Raw Severity'),
         el('th', {}, 'AI ML Prioritization'),
-        el('th', {}, 'Incident Description')
+        el('th', {}, 'Incident Description'),
+        el('th', {}, 'Triage')
       )
     )
   );
@@ -679,7 +760,8 @@ async function loadAlerts() {
             confidence ? el('span', { class: 'mono', style: 'font-size: 10px;' }, `(${confidence})`) : null
           )
         ),
-        el('td', { style: 'max-width: 320px; font-weight: 500;' }, a.message)
+        el('td', { style: 'max-width: 320px; font-weight: 500;' }, a.message),
+        el('td', {}, triageControls(a))
       )
     );
   });
@@ -774,35 +856,50 @@ async function testGateway() {
   }
 }
 
-// ─── Seed Realistic Demo Alerts ───────────────────────────────
+// ─── Open a Manual / Demo Alert ───────────────────────────────
 async function triggerSeedAlerts() {
-  showToast('Seeding demonstration alerts...', 'info');
-  // Attempt to invoke seed endpoint or advise user
+  const serviceId = (state.lastData.health || [])[0]?.service_id
+    || '11111111-1111-1111-1111-111111111111';
   try {
-    const res = await fetch(`${state.gatewayUrl}/alerts`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.token}`,
-      },
-      body: JSON.stringify({
-        service_id: '11111111-1111-1111-1111-111111111111',
-        triggering_metric: 'latency',
-        severity: 'critical',
-        message: 'P99 latency 4,820 ms exceeds threshold 2,000 ms (Payments Gateway)',
-      }),
+    await request('POST', '/analytics/alerts', {
+      service_id: serviceId,
+      triggering_metric: 'latency',
+      severity: 'high',
+      message: 'Manually opened demo alert — P99 latency under investigation',
     });
-    if (res.ok) {
-      showToast('Demo alert posted successfully', 'ok');
-      await loadAlerts();
-    } else {
-      showToast('Live alerts currently active from database', 'ok');
-      await loadAlerts();
-    }
+    showToast('Demo alert opened', 'ok');
   } catch (e) {
-    showToast('Alerts stream re-evaluated', 'info');
-    await loadAlerts();
+    // 403 = signed-in role may not create alerts (ADMIN / DEVELOPER only).
+    showToast(`Could not open alert: ${e.message}`, 'err');
   }
+  await loadAlerts();
+}
+
+// ─── Alert Triage (operator feedback → ML training labels) ────
+async function triageAlert(alertId, change) {
+  try {
+    await request('PATCH', `/analytics/alerts/${alertId}`, change);
+    showToast(change.closed ? 'Alert resolved' : `Priority set to ${change.priority}`, 'ok');
+  } catch (e) {
+    showToast(`Triage failed: ${e.message}`, 'err');
+  }
+  await loadAlerts();
+}
+
+function triageControls(a) {
+  const select = el('select', {
+    class: 'triage-select',
+    title: 'Set the priority this alert actually deserves (used to retrain the ML prioritizer)',
+    onchange: (ev) => ev.target.value && triageAlert(a.id, { priority: ev.target.value }),
+  },
+    el('option', { value: '' }, a.priority ? `✓ ${a.priority}` : 'Set priority…'),
+    ...['low', 'medium', 'high', 'critical'].map((p) => el('option', { value: p }, p))
+  );
+  const resolve = el('button', {
+    class: 'btn btn-outline btn-xs',
+    onclick: () => triageAlert(a.id, { closed: true }),
+  }, 'Resolve');
+  return el('div', { style: 'display: flex; gap: 6px; align-items: center;' }, select, resolve);
 }
 
 // ─── Tab Switching & Section Filter ───────────────────────────

@@ -56,7 +56,7 @@ class MlClientTest {
                 .thenReturn(mockResp);
         when(redis.opsForValue()).thenReturn(valueOperations);
 
-        Map<String, Object> result = mlClient.healthScore(serviceId, snapshot);
+        Map<String, Object> result = mlClient.healthScore(serviceId, snapshot, null);
         assertNotNull(result);
         assertEquals(95.0, result.get("score"));
     }
@@ -69,7 +69,7 @@ class MlClientTest {
         when(redis.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.get("ml:last:health:" + serviceId)).thenReturn("{\"score\":80.0,\"status\":\"warning\"}");
 
-        Map<String, Object> fallback = mlClient.healthFallback(serviceId, Map.of(), timeoutException);
+        Map<String, Object> fallback = mlClient.healthFallback(serviceId, Map.of(), null, timeoutException);
         assertNotNull(fallback);
         assertTrue(Boolean.TRUE.equals(fallback.get("stale")));
         assertEquals(80.0, fallback.get("score"));

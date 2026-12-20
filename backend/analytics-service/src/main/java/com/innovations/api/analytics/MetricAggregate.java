@@ -17,5 +17,17 @@ public record MetricAggregate(
         @JsonProperty("response_time_p95") BigDecimal responseTimeP95,
         @JsonProperty("response_time_p99") BigDecimal responseTimeP99,
         @JsonProperty("error_rate") BigDecimal errorRate,
-        @JsonProperty("success_rate") BigDecimal successRate
-) {}
+        @JsonProperty("success_rate") BigDecimal successRate,
+        // Host resource telemetry; null when no agent reports for the service.
+        @JsonProperty("cpu_usage_pct") BigDecimal cpuUsagePct,
+        @JsonProperty("memory_usage_pct") BigDecimal memoryUsagePct
+) {
+    /** Request metrics only (aggregated from api_logs; no resource telemetry). */
+    public MetricAggregate(UUID serviceId, OffsetDateTime windowStart, OffsetDateTime windowEnd,
+                           String windowSize, int requestCount, BigDecimal rpm,
+                           BigDecimal responseTimeMean, BigDecimal responseTimeP95,
+                           BigDecimal responseTimeP99, BigDecimal errorRate, BigDecimal successRate) {
+        this(serviceId, windowStart, windowEnd, windowSize, requestCount, rpm, responseTimeMean,
+                responseTimeP95, responseTimeP99, errorRate, successRate, null, null);
+    }
+}

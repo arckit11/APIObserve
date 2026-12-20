@@ -114,14 +114,15 @@ class AnomalyResponse(BaseModel):
 class HealthScoreRequest(BaseModel):
     service_id: UUID
     snapshot: MetricSnapshot
-    traffic_stability: float | None = None
+    traffic_stability: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class HealthComponents(BaseModel):
     error: float
     latency: float
-    traffic: float
-    resource: float
+    # None = signal unavailable; it was excluded and the weights renormalised.
+    traffic: float | None = None
+    resource: float | None = None
 
 
 class HealthScoreResponse(BaseModel):

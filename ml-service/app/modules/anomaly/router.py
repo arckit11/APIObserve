@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter
 
-from app.features.pipeline import engineer_snapshot_row
+from app.features.pipeline import engineer_snapshot_row, to_model_input
 from app.kafka import publish_prediction
 from app.schemas import AnomalyRequest, AnomalyResponse
 from app.training import registry
@@ -46,12 +46,9 @@ async def detect_anomaly(req: AnomalyRequest) -> AnomalyResponse:
         publish_prediction("anomaly", req.service_id, resp.model_dump(mode="json"))
         return resp
 
-    # Canonical snapshot feature pipeline — identical features, order, and transformations
-    feature_cols = bundle["feature_cols"]
-    row_df = engineer_snapshot_row(s)
-    # Reindex safely to align with model's expected feature order
-    aligned_df = row_df.reindex(columns=feature_cols, fill_value=0.0)
-    X = bundle["scaler"].transform(aligned_df.values)
+    # Canonical snapshot feature pipeline. Missing cpu/memory telemetry is
+    # imputed with the training mean, never 0 (which would look anomalous).
+    X = to_model_input(engineer_snapshot_row(s), bundle["feature_cols"], bundle["scaler"])
 
     raw_score = float(bundle["model"].score_samples(X)[0])
     contamination = float(bundle["meta"]["hyperparams"].get("contamination", DEFAULT_CONTAMINATION))

@@ -34,6 +34,10 @@ kafka:
   topics:
     api-logs: ${KAFKA_TOPIC_API_LOGS:api-logs}
     api-logs-dlq: ${KAFKA_TOPIC_API_LOGS_DLQ:api-logs-dlq}
+    predictions: ${KAFKA_TOPIC_PREDICTIONS:predictions}
+  listener:
+    # api-logs has 6 partitions; each thread persists a few hundred events/s.
+    concurrency: ${COLLECTOR_CONCURRENCY:3}
 
 management:
   endpoints:

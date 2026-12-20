@@ -6,20 +6,30 @@ all XGBoost / Random Forest / Isolation Forest models.
 
 from app.features.pipeline import (
     FEATURE_COLUMNS,
+    RESOURCE_COLUMNS,
     SNAPSHOT_FEATURE_COLUMNS,
     SPEC,
     build_feature_frame,
     build_snapshot_feature_frame,
     engineer_row,
     engineer_snapshot_row,
+    impute_with_train_means,
+    required_columns,
+    to_model_input,
+    utc_datetime64,
 )
 
 __all__ = [
     "FEATURE_COLUMNS",
+    "RESOURCE_COLUMNS",
     "SNAPSHOT_FEATURE_COLUMNS",
     "SPEC",
     "build_feature_frame",
     "build_snapshot_feature_frame",
     "engineer_row",
     "engineer_snapshot_row",
+    "impute_with_train_means",
+    "required_columns",
+    "to_model_input",
+    "utc_datetime64",
 ]

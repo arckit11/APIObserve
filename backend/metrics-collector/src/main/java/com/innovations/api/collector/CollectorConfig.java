@@ -35,6 +35,10 @@ public class CollectorConfig {
     @Value("${spring.kafka.consumer.group-id:metrics-collector}")
     private String groupId;
 
+    /** Consumer threads per listener; capped in effect by the topic's partition count. */
+    @Value("${kafka.listener.concurrency:3}")
+    private int concurrency;
+
     @Bean
     public ConsumerFactory<String, byte[]> consumerFactory() {
         Map<String, Object> p = new HashMap<>();
@@ -51,6 +55,7 @@ public class CollectorConfig {
     public ConcurrentKafkaListenerContainerFactory<String, byte[]> kafkaListenerContainerFactory() {
         ConcurrentKafkaListenerContainerFactory<String, byte[]> f = new ConcurrentKafkaListenerContainerFactory<>();
         f.setConsumerFactory(consumerFactory());
+        f.setConcurrency(concurrency);
         f.getContainerProperties().setAckMode(AckMode.MANUAL);
         return f;
     }

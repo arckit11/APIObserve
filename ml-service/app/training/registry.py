@@ -21,6 +21,7 @@ Runtime code loads bundles lazily via :func:`get`; the router modules call
 """
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ import joblib
 
 from app.config import settings
 
+logger = logging.getLogger(__name__)
 
 _LOCK = threading.RLock()
 _CACHE: dict[str, dict] = {}
@@ -56,9 +58,13 @@ def save(
     training_rows: int,
     algorithm: str,
     model_dir: Path | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> dict:
     """Persist a trained bundle and return its metadata dict."""
     version = make_version()
+    import sklearn
+    import xgboost
+
     meta = {
         "module": module,
         "version": version,
@@ -67,6 +73,13 @@ def save(
         "training_rows": training_rows,
         "metrics": metrics,
         "hyperparams": hyperparams,
+        # Pickled estimators are only loadable by compatible library versions;
+        # recorded so a load failure can be diagnosed.
+        "library_versions": {
+            "scikit-learn": sklearn.__version__,
+            "xgboost": xgboost.__version__,
+        },
+        **(extra_meta or {}),
     }
     bundle = {
         "model": model,
@@ -80,14 +93,55 @@ def save(
 
     with _LOCK:
         _CACHE[module] = bundle
+    _record_training_run(meta, path)
     return meta
+
+
+def _record_training_run(meta: dict, path: Path) -> None:
+    """Insert the run into ``ml_model_results`` and mark it the active model.
+
+    Best effort: training must not fail because the DB is unreachable (e.g.
+    offline training on a laptop). Disable with ML_RECORD_TRAINING_RUNS=false.
+    """
+    if not settings.record_training_runs:
+        return
+    try:
+        import json
+
+        import psycopg
+
+        with psycopg.connect(settings.pg_dsn, connect_timeout=3) as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ml_model_results SET is_active = FALSE "
+                "WHERE module = %s AND is_active",
+                (meta["module"],),
+            )
+            cur.execute(
+                """
+                INSERT INTO ml_model_results
+                    (module, model_version, algorithm, trained_at, training_rows,
+                     hyperparameters, metrics, artifact_path, is_active)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, TRUE)
+                """,
+                (
+                    meta["module"], meta["version"], meta["algorithm"][:64],
+                    meta["trained_at"], meta["training_rows"],
+                    json.dumps(meta["hyperparams"], default=str),
+                    json.dumps(meta["metrics"], default=str),
+                    str(path)[:512],
+                ),
+            )
+    except Exception as e:
+        logger.warning("Could not record training run for %s in ml_model_results: %s",
+                       meta["module"], e)
 
 
 def get(module: str, model_dir: Path | None = None) -> dict | None:
     """Load (or return cached) bundle for ``module``.
 
-    Returns None if the artifact isn't on disk yet — routers should fall
-    back to the Phase 0 stub behaviour and surface 503 to callers.
+    Returns None if the artifact isn't on disk yet, or can't be unpickled
+    (e.g. it was built with an incompatible scikit-learn/xgboost) — routers
+    then fall back to heuristic mode instead of the service failing to start.
     """
     with _LOCK:
         if module in _CACHE:
@@ -97,7 +151,15 @@ def get(module: str, model_dir: Path | None = None) -> dict | None:
     if not path.exists():
         return None
 
-    bundle = joblib.load(path)
+    try:
+        bundle = joblib.load(path)
+    except Exception as e:
+        logger.error(
+            "Failed to load model artifact %s (%s: %s); serving '%s' in heuristic "
+            "mode. Retrain, or install the library versions it was built with.",
+            path, type(e).__name__, e, module,
+        )
+        return None
     with _LOCK:
         _CACHE[module] = bundle
     return bundle

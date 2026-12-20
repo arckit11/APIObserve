@@ -54,10 +54,10 @@ sleep 20
 
 echo "Step 7: Seed live alerts"
 docker compose exec -T postgres psql -U api_analytics -d api_analytics <<'SQL'
-INSERT INTO alerts (id, service_id, triggering_metric, severity, priority, message, opened_at, closed_at)
+INSERT INTO alerts (id, service_id, triggering_metric, severity, message, opened_at, closed_at)
 VALUES 
-(gen_random_uuid(), '11111111-1111-1111-1111-111111111111', 'latency', 'critical', 'critical', 'P99 latency 4,500 ms exceeds threshold 2,000 ms', NOW(), NULL),
-(gen_random_uuid(), '33333333-3333-3333-3333-333333333333', 'error_rate', 'high', 'high', 'Error rate 18.0% exceeds threshold 10.0%', NOW(), NULL)
+(gen_random_uuid(), '11111111-1111-1111-1111-111111111111', 'latency', 'critical', 'P99 latency 4,500 ms exceeds threshold 2,000 ms', NOW(), NULL),
+(gen_random_uuid(), '33333333-3333-3333-3333-333333333333', 'error_rate', 'high', 'Error rate 18.0% exceeds threshold 10.0%', NOW(), NULL)
 ON CONFLICT DO NOTHING;
 SQL
 

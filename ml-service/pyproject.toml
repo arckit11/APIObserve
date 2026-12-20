@@ -16,7 +16,9 @@ dependencies = [
     "pydantic-settings>=2.5.0",
     "httpx>=0.27.0",              # calls to Analytics Service
     "confluent-kafka>=2.5.0",     # predictions producer
-    "scikit-learn>=1.5.0",
+    # Upper bound: committed .joblib artifacts were pickled with sklearn 1.9 and
+    # do not unpickle under 1.10+. Raise together with a retrain.
+    "scikit-learn>=1.9,<1.10",
     "xgboost>=2.1.0",
     "pandas>=2.2.0",
     "numpy>=2.0.0",
@@ -38,6 +40,7 @@ dev = [
     "mypy>=1.11.0",
     "httpx>=0.27.0",
     "types-requests",
+    "pyyaml>=6.0",                # test_contracts.py
 ]
 
 [tool.setuptools.packages.find]

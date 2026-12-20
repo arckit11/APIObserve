@@ -29,7 +29,8 @@ import reactor.core.publisher.Mono;
  * <ul>
  *   <li>{@code ADMIN}: unrestricted access to all endpoints.</li>
  *   <li>{@code DEVELOPER}: read-only access to dashboard/analytics/auth,
- *       read+write to {@code /registry/**}.</li>
+ *       read+write to {@code /registry/**} and {@code /analytics/alerts/**}
+ *       (alert triage).</li>
  *   <li>{@code VIEWER}: strictly read-only access (GET, HEAD, OPTIONS).</li>
  * </ul>
  */
@@ -38,7 +39,8 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
 
     private static final Logger log = LoggerFactory.getLogger(JwtAuthFilter.class);
     private static final Set<String> OPEN_PREFIXES = Set.of(
-            "/auth/login", "/auth/refresh", "/actuator", "/metrics-preview"
+            // logout authenticates with the refresh token in its body
+            "/auth/login", "/auth/refresh", "/auth/logout", "/actuator", "/metrics-preview"
     );
 
     private final JwtService jwt;
@@ -82,7 +84,7 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
             if (path.startsWith("/admin")) {
                 return forbidden(exchange, "ADMIN role required for admin routes");
             }
-            if (!isRead && !path.startsWith("/registry")) {
+            if (!isRead && !path.startsWith("/registry") && !path.startsWith("/analytics/alerts")) {
                 return forbidden(exchange, "DEVELOPER role cannot modify " + path);
             }
         } else if (roles.contains("VIEWER")) {

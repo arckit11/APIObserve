@@ -112,4 +112,37 @@ class JwtAuthFilterTest {
         filter.filter(exchange, chain).block();
         assertEquals(null, exchange.getResponse().getStatusCode());
     }
+
+    @Test
+    void developerCanTriageAlertsButNotOtherAnalyticsWrites() {
+        String token = jwtService.issueAccessToken(UUID.randomUUID(), "dev", List.of("DEVELOPER"));
+        MockServerWebExchange triage = MockServerWebExchange.from(
+                MockServerHttpRequest.method(HttpMethod.PATCH, "/analytics/alerts/" + UUID.randomUUID())
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build());
+        filter.filter(triage, chain).block();
+        assertEquals(null, triage.getResponse().getStatusCode());
+
+        MockServerWebExchange other = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/analytics/metrics/latest")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build());
+        filter.filter(other, chain).block();
+        assertEquals(HttpStatus.FORBIDDEN, other.getResponse().getStatusCode());
+    }
+
+    @Test
+    void viewerCannotTriageAlerts() {
+        String token = jwtService.issueAccessToken(UUID.randomUUID(), "v", List.of("VIEWER"));
+        MockServerWebExchange ex = MockServerWebExchange.from(
+                MockServerHttpRequest.method(HttpMethod.PATCH, "/analytics/alerts/" + UUID.randomUUID())
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build());
+        filter.filter(ex, chain).block();
+        assertEquals(HttpStatus.FORBIDDEN, ex.getResponse().getStatusCode());
+    }
+
+    @Test
+    void logoutIsReachableWithoutAccessToken() {
+        MockServerWebExchange ex = MockServerWebExchange.from(MockServerHttpRequest.post("/auth/logout").build());
+        filter.filter(ex, chain).block();
+        assertEquals(null, ex.getResponse().getStatusCode());
+    }
 }

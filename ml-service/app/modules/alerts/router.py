@@ -79,7 +79,10 @@ async def prioritize_alert(req: AlertPrioritizeRequest) -> AlertPrioritizeRespon
         alert_id=req.alert_id,
         priority=priority,
         confidence=confidence,
-        rationale=f"RF classification over {len(ALERT_FEATURES)} context features",
+        rationale=(
+            f"Random Forest over {len(ALERT_FEATURES)} open-time context features, "
+            "trained on observed alert outcomes"
+        ),
         model_version=bundle["meta"]["version"],
         model_mode="trained",
         generated_at=datetime.now(UTC),

@@ -87,14 +87,30 @@ and engineered lag / rolling features.
 ## Quick start
 
 ```bash
-cp .env.example .env
-make up               # start postgres, redis, kafka, kafka-ui
-make ps               # verify containers healthy
-make kafka-topics     # should list api-logs, metrics, alerts, predictions, ...
+cp .env.example .env              # then set POSTGRES_PASSWORD and JWT_SECRET (>= 32 chars)
+docker compose up -d --build      # whole stack: infra, 6 Java services, ML, simulator, UI
+make ps                           # all services Up; kafka-init Exited (0)
+make kafka-topics                 # api-logs, api-logs-dlq, metrics, alerts, predictions, service-health
 ```
 
-- Kafka UI: <http://localhost:8090>
-- ML Service (once running locally): <http://localhost:8000/docs>
+| What | URL |
+|---|---|
+| Dashboard (frontend) | <http://localhost:5173> — `admin` / `admin1234!` |
+| API gateway | <http://localhost:8080> |
+| Kafka UI | <http://localhost:8091> |
+| ML service (OpenAPI) | <http://localhost:8000/docs> |
+
+A fresh Postgres volume runs every migration in `db/migrations` automatically.
+For bootstrap history and model training, see `synthetic-data/README.md` and
+`ml-service/README.md` (`synth generate --days 30`, then `python -m app.training.cli all`).
+
+`traffic-simulator` publishes live per-request `api-logs` events for the five
+synthetic services (diurnal load, plus anomaly / failure / transient episodes
+at the rates the models were trained on), so windows, alerts and ML predictions
+update every minute without real clients. It backfills windows missed while it
+was stopped. Tune with `SIM_FAULT_RATE` (e.g. `3` for a busier demo, `0` for a
+quiet one) and `SIM_BACKFILL_HOURS`. Raw `api_logs` are kept
+`API_LOGS_RETENTION_HOURS` (72); aggregated `metrics` are kept.
 
 ## Data & event flow
 

@@ -6,6 +6,7 @@ test period reporting precision, recall, F1, and false-positive rate against gro
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -14,10 +15,33 @@ from sklearn.ensemble import IsolationForest
 from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
 from sklearn.preprocessing import StandardScaler
 
-from app.features import SNAPSHOT_FEATURE_COLUMNS, build_snapshot_feature_frame
+from app.features import (
+    RESOURCE_COLUMNS,
+    SNAPSHOT_FEATURE_COLUMNS,
+    build_snapshot_feature_frame,
+    impute_with_train_means,
+    required_columns,
+)
 from app.training import registry
 
 CONTAMINATION_GRID = (0.01, 0.02, 0.03, 0.05, 0.07, 0.10)
+DEFAULT_CONTAMINATION = 0.05
+
+logger = logging.getLogger(__name__)
+
+
+def _previous_contamination(model_dir: Path) -> float | None:
+    """Contamination of the currently deployed model, if any.
+
+    Scheduled retrains (e.g. inside the container) have no ground-truth
+    labels to tune against; reusing the last label-tuned value keeps the
+    alarm rate stable instead of silently resetting it to the default.
+    """
+    bundle = registry.get("anomaly", model_dir)
+    if not bundle:
+        return None
+    c = bundle.get("meta", {}).get("hyperparams", {}).get("contamination")
+    return float(c) if isinstance(c, (int, float)) and 0 < c <= 0.5 else None
 
 
 def _load_labels() -> pd.DataFrame | None:
@@ -47,7 +71,9 @@ def _chronological_split(df: pd.DataFrame, test_frac: float = 0.2) -> tuple[pd.D
 
 def train(df: pd.DataFrame, model_dir: Path) -> dict:
     engineered = build_snapshot_feature_frame(df)
-    engineered = engineered.dropna(subset=SNAPSHOT_FEATURE_COLUMNS).reset_index(drop=True)
+    engineered = engineered.dropna(
+        subset=required_columns(SNAPSHOT_FEATURE_COLUMNS)
+    ).reset_index(drop=True)
 
     labels_df = _load_labels()
     if labels_df is not None:
@@ -61,6 +87,8 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
         engineered["is_anomaly"] = 0
 
     train_df, test_df = _chronological_split(engineered, test_frac=0.2)
+    train_df, test_df = train_df.copy(), test_df.copy()
+    impute_with_train_means(train_df, [test_df], RESOURCE_COLUMNS)
 
     X_train = train_df[SNAPSHOT_FEATURE_COLUMNS].values
     X_test = test_df[SNAPSHOT_FEATURE_COLUMNS].values
@@ -78,10 +106,18 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
         random_state=42,
     )
 
-    best_contamination = 0.05
+    best_contamination = DEFAULT_CONTAMINATION
     best_f1 = -1.0
 
-    if y_train.sum() > 0:
+    if y_train.sum() == 0:
+        prev = _previous_contamination(model_dir)
+        if prev is not None:
+            best_contamination = prev
+        logger.info(
+            "anomaly: no labels available; using contamination=%s (%s)",
+            best_contamination, "previous model" if prev is not None else "default",
+        )
+    else:
         for c in CONTAMINATION_GRID:
             m = IsolationForest(contamination=c, **hyperparams_base)
             m.fit(X_train_s)

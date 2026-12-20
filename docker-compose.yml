@@ -1,7 +1,14 @@
-# Local dev stack for the AI-Powered API Performance Analytics Platform.
-# Application services (gateway, auth, registry, metrics-collector, analytics,
-# dashboard, ml-service) will be added in later phases; Phase 0 only stands up
-# the infrastructure needed for both subsystems.
+# Local stack for the AI-Powered API Performance Analytics Platform.
+#
+#   docker compose up -d --build
+#
+# Frontend dashboard  http://localhost:5173   (admin / admin1234!)
+# API gateway         http://localhost:8080
+# Kafka UI            http://localhost:8091
+# ML service docs     http://localhost:8000/docs
+#
+# traffic-simulator publishes live api-log events for the five synthetic
+# services, so metrics, alerts and ML predictions flow without real clients.
 
 services:
   postgres:
@@ -67,6 +74,10 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    # After an unclean stop, ZooKeeper keeps the old broker's ephemeral node
+    # until its session expires (~18s) and the broker exits with NodeExists;
+    # a restart then succeeds.
+    restart: on-failure
     healthcheck:
       test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
       interval: 10s
@@ -98,15 +109,18 @@ services:
     networks: [iapi-net]
 
   kafka-ui:
-    image: provectuslabs/kafka-ui:latest
+    image: provectuslabs/kafka-ui:v0.7.2
     container_name: iapi-kafka-ui
     depends_on:
-      - kafka
+      kafka:
+        condition: service_healthy
     ports:
       - "8091:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      DYNAMIC_CONFIG_ENABLED: "false"
+    restart: unless-stopped
     networks: [iapi-net]
 
   auth-service:
@@ -158,8 +172,8 @@ services:
         SERVICE_MODULE: gateway-service
     container_name: iapi-gateway-service
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       registry-service:
         condition: service_started
       auth-service:
@@ -181,8 +195,8 @@ services:
         SERVICE_MODULE: metrics-collector
     container_name: iapi-metrics-collector
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -210,8 +224,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      kafka:
+      redis:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     ports:
       - "${PORT_ANALYTICS:-8084}:8084"
     environment:
@@ -223,6 +239,8 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      API_LOGS_RETENTION_HOURS: ${API_LOGS_RETENTION_HOURS:-72}
+      PREDICTIONS_RETENTION_DAYS: ${PREDICTIONS_RETENTION_DAYS:-30}
     networks: [iapi-net]
 
   ml-service:
@@ -245,6 +263,12 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_locally}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       ML_MODEL_DIR: /app/app/models
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
     networks: [iapi-net]
 
   dashboard-service:
@@ -262,7 +286,7 @@ services:
       analytics-service:
         condition: service_started
       ml-service:
-        condition: service_started
+        condition: service_healthy
     ports:
       - "${PORT_DASHBOARD:-8085}:8085"
     environment:
@@ -274,6 +298,42 @@ services:
       ANALYTICS_HOST: analytics-service
       PORT_ANALYTICS: 8084
       DASHBOARD_ML_TIMEOUT_MS: 2000
+    networks: [iapi-net]
+
+  traffic-simulator:
+    build:
+      context: .
+      dockerfile: deploy/docker/traffic-simulator.Dockerfile
+    container_name: iapi-traffic-simulator
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      metrics-collector:
+        condition: service_started
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-api_analytics}
+      POSTGRES_USER: ${POSTGRES_USER:-api_analytics}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_locally}
+      # 1 = the episode rates the models were trained on; raise for a busier demo.
+      SIM_FAULT_RATE: ${SIM_FAULT_RATE:-1}
+      SIM_BACKFILL_HOURS: ${SIM_BACKFILL_HOURS:-48}
+    restart: unless-stopped
+    networks: [iapi-net]
+
+  frontend:
+    image: nginx:1.27-alpine
+    container_name: iapi-frontend
+    depends_on:
+      - gateway-service
+    ports:
+      - "${PORT_FRONTEND:-5173}:80"
+    volumes:
+      - ./frontend:/usr/share/nginx/html:ro
     networks: [iapi-net]
 
 volumes:
