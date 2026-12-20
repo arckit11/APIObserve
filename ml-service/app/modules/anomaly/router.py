@@ -2,9 +2,11 @@
 
 Isolation Forest scores each observation by the average path length
 required to isolate it in random-split trees; shorter path = more
-anomalous. We map ``model.score_samples`` (higher = normal) into [0, 1]
-where 1 = most anomalous, so the response field name matches intuition.
+anomalous. We map ``model.score_samples`` (higher = normal) through a logistic centred
+on the model's decision threshold into [0, 1]: 1 = most anomalous, 0.5 = the
+threshold itself, so the response field name matches intuition.
 """
+import math
 from datetime import UTC, datetime
 
 from fastapi import APIRouter
@@ -19,12 +21,19 @@ router = APIRouter(prefix="/predict", tags=["anomaly"])
 DEFAULT_CONTAMINATION = 0.05
 
 
-def _score_to_zero_one(raw: float, floor: float, ceil: float) -> float:
-    """Map isolation-forest score (higher=normal) into [0,1] anomaly-score."""
-    if ceil <= floor:
-        return 0.5
-    normal = (raw - floor) / (ceil - floor)
-    return float(max(0.0, min(1.0, 1.0 - normal)))
+SCORE_SCALE = 0.1  # raw-score distance from the threshold that maps to ~0.88 / ~0.12
+
+
+def _score_to_zero_one(raw: float, offset: float, scale: float = SCORE_SCALE) -> float:
+    """Logistic anomaly score centred on the model's decision boundary.
+
+    ``raw`` is IsolationForest.score_samples (higher = more normal) and
+    ``offset`` its ``offset_`` (the contamination threshold). 0.5 therefore means
+    "exactly at the threshold", > 0.5 is flagged anomalous, and a typical normal
+    window lands near 0.1-0.2 — so the number reads the way its name suggests.
+    """
+    z = (offset - raw) / scale
+    return float(1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, z)))))
 
 
 @router.post("/anomaly", response_model=AnomalyResponse)
@@ -54,10 +63,8 @@ async def detect_anomaly(req: AnomalyRequest) -> AnomalyResponse:
     contamination = float(bundle["meta"]["hyperparams"].get("contamination", DEFAULT_CONTAMINATION))
     is_anom = bool(bundle["model"].predict(X)[0] == -1)
 
-    # Rough calibration: use offset_ (decision threshold) as a soft floor
-    # for normalisation. Ceiling defaults to 0 (score_samples upper bound).
-    floor = float(getattr(bundle["model"], "offset_", -0.5))
-    score01 = _score_to_zero_one(raw_score, floor=floor - 0.1, ceil=0.0)
+    offset = float(getattr(bundle["model"], "offset_", -0.5))
+    score01 = _score_to_zero_one(raw_score, offset)
 
     resp = AnomalyResponse(
         service_id=req.service_id,

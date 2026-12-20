@@ -322,6 +322,11 @@ services:
       # 1 = the episode rates the models were trained on; raise for a busier demo.
       SIM_FAULT_RATE: ${SIM_FAULT_RATE:-1}
       SIM_BACKFILL_HOURS: ${SIM_BACKFILL_HOURS:-48}
+      # Presenter control API used by the dashboard's "Demo control" panel.
+      # Published on loopback only: it is unauthenticated by design.
+      SIM_CONTROL_PORT: 8092
+    ports:
+      - "127.0.0.1:${PORT_SIM_CONTROL:-8092}:8092"
     restart: unless-stopped
     networks: [iapi-net]
 

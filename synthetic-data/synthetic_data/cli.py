@@ -148,6 +148,10 @@ def stream(
         help="On start, fill missed 1-minute windows up to this far back (0 = off).",
     ),
     seed: int | None = typer.Option(None, envvar="SIM_SEED", help="RNG seed (default: random)."),
+    control_port: int = typer.Option(
+        0, envvar="SIM_CONTROL_PORT",
+        help="Serve the presenter control API (GET /status, POST /inject) on this port; 0 = off.",
+    ),
 ) -> None:
     """Publish live per-request api-log events for the synthetic services."""
     import logging
@@ -156,7 +160,7 @@ def stream(
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     run(bootstrap, topic, settings.dsn, fault_rate=fault_rate,
-        backfill_hours=backfill_hours, seed=seed)
+        backfill_hours=backfill_hours, seed=seed, control_port=control_port)
 
 
 if __name__ == "__main__":

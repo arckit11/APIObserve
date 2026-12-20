@@ -17,14 +17,19 @@ final class DashboardSignals {
     /** Minimum points before a traffic-stability estimate is meaningful. */
     static final int MIN_STABILITY_POINTS = 10;
 
+    /** Request-rate jitter below this CV is normal; keep in sync with health/score.py. */
+    static final double STABILITY_CV_FLOOR = 0.15;
+    static final double STABILITY_CV_SPAN = 0.65;
+
     /** Must match PAYMENT_AUTH_KEYWORDS in ml-service/app/modules/alerts/train.py. */
     private static final Set<String> PAYMENT_AUTH_KEYWORDS = Set.of("payment", "pay", "auth", "billing");
 
     private DashboardSignals() {}
 
     /**
-     * Traffic stability in [0, 1]: {@code 1 - min(1, CV)} where CV is the
-     * coefficient of variation of per-minute request counts. Returns
+     * Traffic stability in [0, 1]: {@code 1 - clamp((CV - 0.15) / 0.65)} where CV is
+     * the coefficient of variation of per-minute request counts (jitter below 15% is
+     * normal and costs nothing). Returns
      * {@code null} when there is too little data — the ML health score then
      * excludes the signal rather than guessing.
      */
@@ -43,7 +48,7 @@ final class DashboardSignals {
         double var = 0;
         for (double c : counts) var += (c - mean) * (c - mean);
         double cv = Math.sqrt(var / counts.length) / mean;
-        return Math.max(0.0, 1.0 - Math.min(1.0, cv));
+        return 1.0 - Math.min(1.0, Math.max(0.0, cv - STABILITY_CV_FLOOR) / STABILITY_CV_SPAN);
     }
 
     static boolean isPaymentOrAuth(String serviceName) {

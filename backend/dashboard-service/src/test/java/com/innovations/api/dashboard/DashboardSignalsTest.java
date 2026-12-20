@@ -24,6 +24,19 @@ class DashboardSignalsTest {
     }
 
     @Test
+    void normalRequestJitterCostsNothing() {
+        Double s = DashboardSignals.trafficStability(rows(100, 108, 92, 105, 97, 100, 108, 92, 105, 97));
+        assertEquals(1.0, s, 1e-9);
+    }
+
+    @Test
+    void moderateVolatilityIsPartiallyPenalised() {
+        // CV = 0.4 -> 1 - (0.4 - 0.15) / 0.65
+        Double s = DashboardSignals.trafficStability(rows(60, 140, 60, 140, 60, 140, 60, 140, 60, 140));
+        assertEquals(1.0 - 0.25 / 0.65, s, 1e-9);
+    }
+
+    @Test
     void volatileTrafficIsLessStable() {
         Double s = DashboardSignals.trafficStability(rows(10, 200, 10, 200, 10, 200, 10, 200, 10, 200));
         assertTrue(s >= 0.0 && s < 0.2, "expected low stability, got " + s);

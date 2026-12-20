@@ -30,10 +30,14 @@ import io
 import json
 import logging
 import math
+import queue
+import re
 import signal
+import threading
 import time
 import uuid
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -211,6 +215,133 @@ def maybe_start_episode(now: datetime, rng: np.random.Generator, fault_rate: flo
             error_rate_floor=0.0 if latency_spike else float(rng.uniform(0.11, 0.25)),
         )
     return None
+
+
+# ─── Presenter scenarios + control API ─────────────────────────
+SCENARIOS: dict[str, str] = {
+    "latency_spike": "Latency spike — P99 ×4.5 for 6 minutes (anomaly)",
+    "error_burst": "Error burst — ~25% 5xx for 5 minutes",
+    "outage": "Hard outage — errors + multi-second P99 for 8 minutes",
+    "slow_burn": "Slow-burn failure — 12 min degradation ramp, then 8 min outage",
+}
+
+
+def build_scenario(kind: str, now: datetime) -> LiveEpisode:
+    """Deterministic, demo-sized episodes (the random ones last 10-25 min)."""
+    if kind == "latency_spike":
+        return LiveEpisode(kind="anomaly", start=now, end=now + timedelta(minutes=6),
+                           latency_multiplier=4.5)
+    if kind == "error_burst":
+        return LiveEpisode(kind="transient", start=now, end=now + timedelta(minutes=5),
+                           error_rate_floor=0.25)
+    if kind == "outage":
+        return LiveEpisode(kind="failure", start=now, end=now + timedelta(minutes=8),
+                           error_rate_floor=0.35, p99_floor_ms=4500.0)
+    if kind == "slow_burn":
+        onset = now + timedelta(minutes=12)
+        return LiveEpisode(kind="failure", start=onset, end=onset + timedelta(minutes=8),
+                           precursor_start=now, error_rate_floor=0.30, p99_floor_ms=4000.0)
+    raise ValueError(f"unknown scenario {kind!r}")
+
+
+def apply_command(cmd: dict, profiles: list[ServiceProfile],
+                  episodes: dict[str, LiveEpisode | None], now: datetime) -> str:
+    """Apply one control command to the live episode table; returns a log line."""
+    scenario = cmd.get("scenario")
+    target = str(cmd.get("service", "")).strip().lower()
+    if target in ("all", "*") and scenario == "clear":
+        picked = list(profiles)
+    else:
+        picked = [p for p in profiles if target in (p.name.lower(), str(p.service_id))]
+    if not picked:
+        raise ValueError(f"unknown service {cmd.get('service')!r}")
+    if scenario == "clear":
+        for p in picked:
+            episodes[str(p.service_id)] = None
+        return f"cleared faults on {', '.join(p.name for p in picked)}"
+    ep = build_scenario(str(scenario), now)
+    episodes[str(picked[0].service_id)] = ep
+    return f"injected {scenario} on {picked[0].name}"
+
+
+def _snapshot(profiles: list[ServiceProfile], episodes: dict[str, LiveEpisode | None]) -> dict:
+    now = datetime.now(UTC)
+    services = {}
+    for p in profiles:
+        ep = episodes.get(str(p.service_id))
+        active = ep is not None and ep.end > now
+        services[p.name] = {
+            "service_id": str(p.service_id),
+            "episode": (ep.kind if ep.start <= now else "failure-precursor") if active else None,
+            "ends_at": _iso(ep.end) if active else None,
+        }
+    return {"now": _iso(now), "scenarios": SCENARIOS, "services": services}
+
+
+_ORIGIN_OK = re.compile(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$")
+
+
+def start_control_server(port: int, profiles: list[ServiceProfile],
+                         episodes: dict[str, LiveEpisode | None],
+                         commands: "queue.SimpleQueue[dict]") -> ThreadingHTTPServer:
+    """Tiny HTTP API for the presenter UI: GET /status, POST /inject.
+
+    No authentication, and only localhost browser origins are allowed (CORS);
+    docker-compose publishes the port on the loopback interface only.
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: dict) -> None:
+            raw = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            origin = self.headers.get("Origin", "")
+            if _ORIGIN_OK.match(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_OPTIONS(self):  # noqa: N802 - http.server API
+            self.send_response(204)
+            origin = self.headers.get("Origin", "")
+            if _ORIGIN_OK.match(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Max-Age", "600")
+            self.end_headers()
+
+        def do_GET(self):  # noqa: N802
+            if self.path.split("?")[0] == "/status":
+                self._send(200, _snapshot(profiles, episodes))
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):  # noqa: N802
+            if self.path.split("?")[0] != "/inject":
+                return self._send(404, {"error": "not found"})
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 4096)
+                cmd = json.loads(self.rfile.read(length) or b"{}")
+                scenario = cmd.get("scenario")
+                if scenario != "clear" and scenario not in SCENARIOS:
+                    raise ValueError(f"scenario must be one of {sorted(SCENARIOS)} or 'clear'")
+                # Validate the target now so the UI gets the error; apply in the main loop.
+                apply_command(cmd, profiles, {}, datetime.now(UTC))
+                commands.put(cmd)
+                self._send(202, {"accepted": True, "scenario": scenario, "service": cmd.get("service")})
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send(400, {"error": str(exc)})
+
+        def log_message(self, *_args):  # keep the simulator log clean
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, name="sim-control", daemon=True).start()
+    log.info("control API listening on :%d (GET /status, POST /inject)", port)
+    return server
 
 
 # ─── Event construction ────────────────────────────────────────
@@ -409,6 +540,7 @@ def run(
     seed: int | None = None,
     profiles: list[ServiceProfile] | None = None,
     resource_offset_s: int = 20,
+    control_port: int = 0,
 ) -> None:
     from confluent_kafka import Producer  # local import: optional for batch use
 
@@ -439,6 +571,9 @@ def run(
     signal.signal(signal.SIGINT, _stop)
 
     episodes: dict[str, LiveEpisode | None] = {str(p.service_id): None for p in profiles}
+    commands: queue.SimpleQueue[dict] = queue.SimpleQueue()
+    if control_port:
+        start_control_server(control_port, profiles, episodes, commands)
     noise: dict[str, float] = {}
     resources: dict[datetime, dict[str, tuple[float, float]]] = {}
     delivery_errors = [0]
@@ -459,6 +594,16 @@ def run(
         if delay > 0:
             time.sleep(delay)
         minute = second.replace(second=0)
+
+        while True:  # presenter commands, applied at the next second boundary
+            try:
+                cmd = commands.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                log.info("control: %s", apply_command(cmd, profiles, episodes, second))
+            except ValueError as exc:
+                log.warning("control command ignored: %s", exc)
 
         if minute != current_minute:
             if current_minute is not None:

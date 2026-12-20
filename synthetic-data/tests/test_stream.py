@@ -101,3 +101,71 @@ def test_episode_hazard_matches_daily_rates():
     assert kinds.count("failure") == pytest.approx(n * per_min * 0.6, rel=0.15)
     assert kinds.count("transient") == pytest.approx(n * per_min * 1.5, rel=0.15)
     assert maybe_start_episode(T0, rng, 0.0) is None
+
+
+# ─── presenter control API ─────────────────────────────────────
+def _profiles_and_table():
+    from synthetic_data.stream import LiveEpisode  # noqa: F401
+    return DEFAULT_PROFILES, {str(p.service_id): None for p in DEFAULT_PROFILES}
+
+
+def test_scenarios_are_demo_sized_and_ordered():
+    from synthetic_data.stream import SCENARIOS, build_scenario
+
+    for kind in SCENARIOS:
+        ep = build_scenario(kind, T0)
+        assert timedelta(minutes=5) <= ep.end - (ep.precursor_start or ep.start) <= timedelta(minutes=20)
+    sb = build_scenario("slow_burn", T0)
+    assert sb.precursor_start == T0 and sb.start == T0 + timedelta(minutes=12)
+    with pytest.raises(ValueError):
+        build_scenario("meteor", T0)
+
+
+def test_apply_command_injects_and_clears():
+    from synthetic_data.stream import apply_command
+
+    profs, table = _profiles_and_table()
+    msg = apply_command({"service": "Payments-API", "scenario": "outage"}, profs, table, T0)
+    assert "payments-api" in msg
+    assert table[str(profs[0].service_id)].kind == "failure"
+    assert sum(e is not None for e in table.values()) == 1
+    apply_command({"service": "all", "scenario": "clear"}, profs, table, T0)
+    assert all(e is None for e in table.values())
+    with pytest.raises(ValueError):
+        apply_command({"service": "nope", "scenario": "outage"}, profs, table, T0)
+
+
+def test_control_server_validates_and_queues():
+    import json
+    import queue
+    import urllib.error
+    import urllib.request
+
+    from synthetic_data.stream import start_control_server
+
+    profs, table = _profiles_and_table()
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    server = start_control_server(0, profs, table, q)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        def post(body, origin="http://localhost:5173"):
+            req = urllib.request.Request(f"{base}/inject", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json", "Origin": origin})
+            try:
+                with urllib.request.urlopen(req) as r:
+                    return r.status, r.headers.get("Access-Control-Allow-Origin")
+            except urllib.error.HTTPError as e:
+                return e.code, None
+
+        assert post({"service": "orders-api", "scenario": "outage"}) == (202, "http://localhost:5173")
+        assert q.get_nowait()["service"] == "orders-api"
+        assert post({"service": "orders-api", "scenario": "meteor"})[0] == 400
+        assert post({"service": "nope", "scenario": "outage"})[0] == 400
+        assert q.empty()
+        # Foreign origins get no CORS grant, so a random web page cannot drive the demo.
+        assert post({"service": "orders-api", "scenario": "clear"}, origin="https://evil.example")[1] is None
+        with urllib.request.urlopen(f"{base}/status") as r:
+            st = json.load(r)
+        assert set(st["services"]) == {p.name for p in profs} and "outage" in st["scenarios"]
+    finally:
+        server.shutdown()

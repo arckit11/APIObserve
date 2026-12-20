@@ -17,6 +17,7 @@ COPY synthetic-data/synthetic_data ./synthetic_data
 
 RUN useradd --system --uid 10001 sim
 USER sim
+EXPOSE 8092
 
 ENTRYPOINT ["synth"]
 CMD ["stream"]

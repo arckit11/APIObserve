@@ -166,8 +166,8 @@ def test_perfect_service_without_optional_signals_is_healthy():
 
 
 def test_health_uses_traffic_and_resource_when_present():
-    j = _health(traffic_stability=0.5, cpu_usage_pct=50.0, memory_usage_pct=10.0)
-    # 0.3*1 + 0.3*1 + 0.2*0.5 + 0.2*0.5
+    j = _health(traffic_stability=0.5, cpu_usage_pct=77.5, memory_usage_pct=10.0)
+    # 0.3*1 + 0.3*1 + 0.2*0.5 + 0.2*0.5  (77.5% sits halfway between "fine" 60% and "full" 95%)
     assert j["score"] == pytest.approx(80.0)
     assert j["components"]["resource"] == pytest.approx(0.5)
 

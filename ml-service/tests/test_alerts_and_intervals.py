@@ -103,9 +103,11 @@ def test_alert_frequency_counts_prior_24h_on_same_service():
 def test_traffic_stability_matches_dashboard_definition():
     assert traffic_stability([100] * 10) == pytest.approx(1.0)
     assert traffic_stability([100] * 5) is None
-    counts = [10, 200] * 5
-    expected = 1 - min(1.0, np.std(counts) / np.mean(counts))
-    assert traffic_stability(counts) == pytest.approx(max(0.0, expected))
+    assert traffic_stability([100, 108, 92, 105, 97] * 2) == pytest.approx(1.0)   # normal jitter is free
+    spiky = [10, 200] * 5
+    assert traffic_stability(spiky) == pytest.approx(0.0)
+    mid = [60, 140] * 5                                                       # CV = 0.4
+    assert traffic_stability(mid) == pytest.approx(1 - (0.4 - 0.15) / 0.65)
 
 
 def test_health_score_ignores_nan_resources():
@@ -147,3 +149,22 @@ def test_anomaly_label_free_retrain_keeps_previous_contamination(tmp_path, monke
         lambda module, model_dir=None: {"meta": {"hyperparams": {"contamination": "auto"}}},
     )
     assert anomaly_train._previous_contamination(tmp_path) is None
+
+
+def test_anomaly_score_is_centred_on_the_decision_boundary():
+    from app.modules.anomaly.router import _score_to_zero_one
+
+    offset = -0.6
+    assert _score_to_zero_one(offset, offset) == pytest.approx(0.5)
+    assert _score_to_zero_one(-0.4, offset) < 0.2      # typical normal window
+    assert _score_to_zero_one(-0.8, offset) > 0.8      # clearly anomalous
+    assert _score_to_zero_one(-0.3, offset) < _score_to_zero_one(-0.5, offset)  # monotone
+    assert 0.0 <= _score_to_zero_one(-50, offset) <= 1.0
+
+
+def test_resource_component_ignores_normal_utilisation():
+    assert health_components(0, 0, None, 30.0, 25.0)["resource"] == pytest.approx(1.0)
+    assert health_components(0, 0, None, 60.0, 10.0)["resource"] == pytest.approx(1.0)
+    assert health_components(0, 0, None, 95.0, 10.0)["resource"] == pytest.approx(0.0)
+    mid = health_components(0, 0, None, 10.0, 77.5)["resource"]
+    assert mid == pytest.approx(0.5)

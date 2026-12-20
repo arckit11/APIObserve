@@ -1,1016 +1,489 @@
-// Apex Observability Platform — Frontend Application Logic
-// Zero-build single-page telemetry console for API Performance Analytics.
+// Apex Observability — core: state, API client, auth, data model, refresh loop.
+// Rendering lives in views.js; charts in charts.js. No build step, no network deps.
+'use strict';
+
+const params = new URLSearchParams(location.search);
+const defaultGateway = `${location.protocol === 'https:' ? 'https' : 'http'}://${location.hostname || 'localhost'}:8080`;
 
 const state = {
-  token: sessionStorage.getItem('iapi_token') || null,
-  refreshToken: sessionStorage.getItem('iapi_refresh') || null,
-  gatewayUrl: sessionStorage.getItem('iapi_gw') || 'http://localhost:8080',
-  autoSyncSeconds: 10,
-  timerInterval: null,
-  countdown: 10,
-  activeTab: 'all',
-  filterText: '',
-  lastData: {
-    health: [],
-    traffic: [],
-    latency: [],
-    predictions: [],
-    alerts: [],
-  },
+  token: sessionStorage.getItem('iapi_token'),
+  refreshToken: sessionStorage.getItem('iapi_refresh'),
+  gatewayUrl: sessionStorage.getItem('iapi_gw') || defaultGateway,
+  simUrl: sessionStorage.getItem('iapi_sim') || `http://${location.hostname || 'localhost'}:8092`,
+  username: sessionStorage.getItem('iapi_user') || 'admin',
+  view: 'overview',
+  selectedSvc: null,
+  rangeMin: 60,
+  syncSec: 10,
+  syncTimer: null,
+  loading: false,
+  lastOk: 0,
+  lastErr: null,
+  raw: null,
+  model: null,
+  prevModel: null,
+  registry: new Map(),
+  activity: [],
+  seenAlerts: null,
+  chartMode: {},
+  sim: { ok: null, data: null },
+  firstLoad: true,
 };
 
-// ─── Service Metadata & Friendly Identifiers ───────────────────
-const SERVICE_REGISTRY = {
-  '11111111-1111-1111-1111-111111111111': { name: 'Payments API', icon: '💳', group: 'Monitored' },
-  '22222222-2222-2222-2222-222222222222': { name: 'Inventory API', icon: '📦', group: 'Monitored' },
-  '33333333-3333-3333-3333-333333333333': { name: 'Orders API', icon: '🛒', group: 'Monitored' },
-  '44444444-4444-4444-4444-444444444444': { name: 'Notifications API', icon: '🔔', group: 'Monitored' },
-  '55555555-5555-5555-5555-555555555555': { name: 'Users API', icon: '👥', group: 'Monitored' },
-  '00000000-0000-0000-0000-00000000feed': { name: 'Gateway Core Router', icon: '🌐', group: 'Platform' },
-  'a0000001-0000-0000-0000-000000000001': { name: 'Auth Service', icon: '🔐', group: 'Platform' },
-  'a0000002-0000-0000-0000-000000000002': { name: 'Registry Service', icon: '📋', group: 'Platform' },
-  'a0000003-0000-0000-0000-000000000003': { name: 'Analytics Service', icon: '📊', group: 'Platform' },
-  'a0000004-0000-0000-0000-000000000004': { name: 'Dashboard Service', icon: '⚡', group: 'Platform' },
-};
-
-function getServiceMeta(serviceId) {
-  if (!serviceId) return { name: 'Unknown Service', icon: '⚙️', shortId: '—', fullId: '' };
-  const found = SERVICE_REGISTRY[serviceId];
-  const shortId = serviceId.slice(0, 8) + '…';
-  if (found) {
-    return { name: found.name, icon: found.icon, shortId, fullId: serviceId, group: found.group };
-  }
-  return { name: `Service ${shortId}`, icon: '⚡', shortId, fullId: serviceId, group: 'Service' };
-}
-
-// ─── DOM Helpers ──────────────────────────────────────────────
-const $ = (sel) => document.querySelector(sel);
-const $$ = (sel) => Array.from(document.querySelectorAll(sel));
-
-const el = (tag, attrs = {}, ...children) => {
+// ─── tiny DOM helpers ────────────────────────────────────────
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+function el(tag, attrs = {}, ...kids) {
   const n = document.createElement(tag);
-  Object.entries(attrs).forEach(([k, v]) => {
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
     if (k === 'class') n.className = v;
-    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
-    else if (k === 'html') n.innerHTML = v;
-    else n.setAttribute(k, v);
-  });
-  children.flat().filter((c) => c != null).forEach((c) => {
-    n.append(c instanceof Node ? c : document.createTextNode(String(c)));
-  });
-  return n;
-};
-
-const fmt = (n, digits = 1) =>
-  n == null ? '—' : Number(n).toLocaleString(undefined, { maximumFractionDigits: digits });
-
-const pct = (n) => (n == null ? '—' : (Number(n) * 100).toFixed(1) + '%');
-
-function timeAgo(dateString) {
-  if (!dateString) return '—';
-  const diff = Math.floor((Date.now() - new Date(dateString).getTime()) / 1000);
-  if (diff < 60) return `${Math.max(1, diff)}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return new Date(dateString).toLocaleDateString();
-}
-
-function showToast(message, type = 'info') {
-  const container = $('#toast-container');
-  if (!container) return;
-  const toast = el('div', { class: `toast ${type}` },
-    type === 'ok' ? '✓ ' : type === 'err' ? '⚠ ' : 'ℹ ',
-    message
-  );
-  container.append(toast);
-  setTimeout(() => {
-    toast.style.opacity = '0';
-    setTimeout(() => toast.remove(), 350);
-  }, 3500);
-}
-
-function setStatus(text, kind = '') {
-  const statusEl = $('#status');
-  if (statusEl) {
-    statusEl.textContent = text;
-    statusEl.className = 'pill ' + kind;
+    else if (k === 'style' && typeof v === 'object') Object.entries(v).forEach(([sk, sv]) => n.style.setProperty(sk.startsWith('--') ? sk : sk.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`), sv));
+    else if (k.startsWith('on') && typeof v === 'function') n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? '' : v);
   }
+  kids.flat(Infinity).forEach((c) => { if (c != null && c !== false) n.append(c instanceof Node ? c : document.createTextNode(String(c))); });
+  return n;
 }
 
-// ─── API Client ───────────────────────────────────────────────
+// Static, trusted SVG icon markup only (never interpolate API data into these).
+const ICONS = {
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
+  x: '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
+  bolt: '<path d="M13 2 3 14h9l-1 8 10-12h-9z"/>',
+  pause: '<circle cx="12" cy="12" r="10"/><path d="M10 9v6M14 9v6"/>',
+  up: '<path d="m6 15 6-6 6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+  open: '<path d="M7 17 17 7M8 7h9v9"/>',
+  play: '<polygon points="6 4 20 12 6 20"/>',
+  server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+  db: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+  kafka: '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m8.2 10.8 7.6-3.6M8.2 13.2l7.6 3.6"/>',
+  brain: '<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V4a3 3 0 0 0-3 0zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-3 1"/>',
+  monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  gate: '<path d="M4 21V8l8-5 8 5v13M9 21v-6h6v6"/>',
+  chart: '<path d="M3 3v18h18M7 15l4-4 3 3 5-6"/>',
+};
+function icon(name, size = 14) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('width', size); s.setAttribute('height', size);
+  s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '2.2');
+  s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round'); s.setAttribute('aria-hidden', 'true');
+  s.innerHTML = ICONS[name] || ''; // eslint-disable-line no-unsanitized/property -- static literals above
+  return s;
+}
+
+// ─── formatting ──────────────────────────────────────────────
+const nf = (n, d = 0) => (n == null || isNaN(n) ? '—' : Number(n).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: 0 }));
+const fmtMs = (v) => (v == null || isNaN(v) ? '—' : v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)} s` : `${Math.round(v)} ms`);
+const fmtPct = (frac, d = 1) => (frac == null || isNaN(frac) ? '—' : `${(frac * 100).toFixed(d)}%`);
+const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+function ago(ts) {
+  if (!ts) return '—';
+  const s = Math.max(0, Math.round((Date.now() - new Date(ts).getTime()) / 1000));
+  if (s < 5) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+const clock = (t = Date.now()) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+
+const FEATURE_LABELS = {
+  response_time_p99: 'P99 latency', response_time_p95: 'P95 latency', response_time_mean: 'Mean latency',
+  error_rate: 'Error rate', cpu_usage_pct: 'CPU usage', memory_usage_pct: 'Memory usage', request_count: 'Request volume',
+  rpm: 'Request rate', rpm_lag_1h: 'Traffic 1 h ago', rpm_lag_6h: 'Traffic 6 h ago', rpm_lag_24h: 'Traffic 24 h ago',
+  rpm_rolling_15m: 'Recent traffic (15 m)', hour_sin: 'Time of day', hour_cos: 'Time of day', dow_sin: 'Day of week',
+  dow_cos: 'Day of week', ongoing_failure: 'Failure in progress',
+};
+const featureLabel = (f) => FEATURE_LABELS[f] || cap(String(f).replace(/_/g, ' '));
+
+// ─── service metadata (names come from the registry; colour follows the entity) ───
+const SLOT = { 'payments-api': 1, 'inventory-api': 2, 'orders-api': 3, 'user-api': 4, 'notification-api': 5 };
+let extraSlot = 6;
+const slotFor = new Map();
+function prettyName(name) {
+  if (name === 'gateway-unresolved') return 'Platform Gateway';
+  return String(name).split('-').map((w) => (w === 'api' ? 'API' : cap(w))).join(' ');
+}
+function svcMeta(id) {
+  const reg = state.registry.get(id);
+  const name = reg?.name || `service-${String(id).slice(0, 8)}`;
+  if (!slotFor.has(name)) slotFor.set(name, SLOT[name] || Math.min(extraSlot++, 6));
+  const pretty = prettyName(name);
+  const initials = pretty.split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase();
+  return { id, name, pretty, initials, color: `var(--s${slotFor.get(name)})` };
+}
+
+const STATUS = {
+  healthy: { label: 'Healthy', icon: 'check', color: 'var(--good)' },
+  warning: { label: 'Warning', icon: 'alert', color: 'var(--warn)' },
+  degraded: { label: 'Degraded', icon: 'alert', color: 'var(--serious)' },
+  critical: { label: 'Critical', icon: 'x', color: 'var(--crit)' },
+  idle: { label: 'No traffic', icon: 'pause', color: 'var(--ink-3)' },
+  unknown: { label: 'Unknown', icon: 'info', color: 'var(--ink-3)' },
+};
+const SEVERITY = {
+  low: { icon: 'info' }, medium: { icon: 'alert' }, high: { icon: 'alert' }, critical: { icon: 'x' },
+};
+const RISK_COLOR = { low: 'var(--good)', medium: 'var(--warn)', high: 'var(--serious)', critical: 'var(--crit)' };
+
+// ─── status line, toasts ─────────────────────────────────────
+function setStatus(text, kind = '') {
+  const s = $('#status');
+  if (s) { s.textContent = text; s.className = `pill ${kind}`; }
+}
+function toast(message, type = 'info') {
+  const box = $('#toast-container');
+  const t = el('div', { class: `toast ${type}` }, icon(type === 'err' ? 'x' : type === 'ok' ? 'check' : type === 'warn' ? 'alert' : 'info', 16), el('span', {}, message));
+  box.append(t);
+  setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 400); }, type === 'warn' || type === 'err' ? 6000 : 3800);
+}
+function logActivity(kind, text, color) {
+  state.activity.unshift({ t: Date.now(), kind, text, color: color || 'var(--ink-2)' });
+  if (state.activity.length > 60) state.activity.length = 60;
+}
+
+// ─── API client (JWT with refresh-token rotation) ────────────
 async function request(method, path, body, retried = false) {
   const headers = { Accept: 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
-  const res = await fetch(`${state.gatewayUrl}${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  // Access tokens are short-lived: refresh once (rotating the refresh token) and retry.
-  if (res.status === 401 && !retried && (await refreshSession())) {
-    return request(method, path, body, true);
+  let res;
+  try {
+    res = await fetch(`${state.gatewayUrl}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (e) {
+    throw new Error(`Gateway unreachable at ${state.gatewayUrl}`);
   }
+  if (res.status === 401 && !retried && (await refreshSession())) return request(method, path, body, true);
   if (!res.ok) {
     let detail = '';
     try { detail = (await res.json()).detail || ''; } catch (_) { /* no body */ }
-    throw new Error(`${res.status} ${res.statusText} on ${path}${detail ? ` — ${detail}` : ''}`);
+    const err = new Error(`${res.status} ${path}${detail ? ` — ${detail}` : ''}`);
+    err.status = res.status;
+    throw err;
   }
   return res.status === 204 ? null : res.json();
 }
-
 const api = (path) => request('GET', path);
 
-function storeTokens(data) {
-  state.token = data.access_token;
-  state.refreshToken = data.refresh_token;
+function storeTokens(d, username) {
+  state.token = d.access_token; state.refreshToken = d.refresh_token;
   sessionStorage.setItem('iapi_token', state.token);
   sessionStorage.setItem('iapi_refresh', state.refreshToken);
+  if (username) { state.username = username; sessionStorage.setItem('iapi_user', username); }
 }
-
+function clearSession() {
+  state.token = state.refreshToken = null;
+  ['iapi_token', 'iapi_refresh'].forEach((k) => sessionStorage.removeItem(k));
+}
 async function refreshSession() {
   if (!state.refreshToken) return false;
   try {
     const res = await fetch(`${state.gatewayUrl}/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: state.refreshToken }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: state.refreshToken }),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw new Error(String(res.status));
     storeTokens(await res.json());
     return true;
   } catch (_) {
-    clearSession();
-    updateAuthUI(false);
-    showToast('Session expired — please sign in again', 'err');
+    clearSession(); showLogin('Session expired — please sign in again.');
     return false;
   }
 }
 
-function clearSession() {
-  state.token = null;
-  state.refreshToken = null;
-  sessionStorage.removeItem('iapi_token');
-  sessionStorage.removeItem('iapi_refresh');
+function showLogin(message = '') {
+  stopSync();
+  $('#app').classList.add('hidden'); $('#login-screen').classList.remove('hidden');
+  $('#login-error').textContent = message; $('#login-gw').textContent = state.gatewayUrl;
 }
-
-// ─── Authentication ───────────────────────────────────────────
-async function login() {
-  const username = $('#username').value.trim();
-  const password = $('#password').value;
-  setStatus('Authenticating…');
+function showApp() {
+  $('#login-screen').classList.add('hidden'); $('#app').classList.remove('hidden');
+  $('#user-name').textContent = state.username;
+  $('#user-avatar').textContent = state.username.slice(0, 2).toUpperCase();
+}
+async function login(username, password) {
+  const err = $('#login-error'); err.textContent = '';
+  const btn = $('#login'); btn.disabled = true; btn.textContent = 'Signing in…';
   try {
-    const res = await fetch(`${state.gatewayUrl}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-    storeTokens(await res.json());
-    updateAuthUI(true, username);
-    showToast(`Signed in successfully as ${username}`, 'ok');
-    await refreshAll();
-  } catch (err) {
-    setStatus(`Login failed: ${err.message}`, 'err');
-    showToast(`Login failed: ${err.message}`, 'err');
-  }
+    let res;
+    try {
+      res = await fetch(`${state.gatewayUrl}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
+    } catch (e) { throw new Error(`Cannot reach the gateway at ${state.gatewayUrl}. Is the stack up?`); }
+    if (res.status === 401) throw new Error('Wrong username or password.');
+    if (!res.ok) throw new Error(`Login failed (HTTP ${res.status}).`);
+    storeTokens(await res.json(), username);
+    showApp(); await start();
+  } catch (e) { err.textContent = e.message; } finally { btn.disabled = false; btn.textContent = 'Sign in'; }
 }
-
 function logout() {
-  // Revoke the refresh token server-side (best effort), then drop local state.
   if (state.refreshToken) {
-    fetch(`${state.gatewayUrl}/auth/logout`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: state.refreshToken }),
-    }).catch(() => {});
+    fetch(`${state.gatewayUrl}/auth/logout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: state.refreshToken }) }).catch(() => {});
   }
-  clearSession();
-  updateAuthUI(false);
-  setStatus('Signed out', '');
-  showToast('Signed out of session', 'info');
+  clearSession(); state.model = state.prevModel = state.raw = null; state.seenAlerts = null; state.firstLoad = true; state.activity = [];
+  showLogin('');
 }
 
-function updateAuthUI(isSignedIn, username = 'admin') {
-  const signedOutBox = $('#auth-signed-out');
-  const signedInBox = $('#auth-signed-in');
-  const authStatus = $('#auth-status');
-  const userNameEl = $('#auth-user-name');
+// ─── data: fetch → model ─────────────────────────────────────
+const iso = (ms) => new Date(ms).toISOString();
 
-  if (isSignedIn) {
-    if (signedOutBox) signedOutBox.classList.add('hidden');
-    if (signedInBox) signedInBox.classList.remove('hidden');
-    if (userNameEl) userNameEl.textContent = username;
-    if (authStatus) {
-      authStatus.textContent = 'authenticated';
-      authStatus.className = 'pill ok';
-    }
-  } else {
-    if (signedOutBox) signedOutBox.classList.remove('hidden');
-    if (signedInBox) signedInBox.classList.add('hidden');
-    if (authStatus) {
-      authStatus.textContent = 'signed out';
-      authStatus.className = 'pill';
-    }
-  }
+async function fetchAll() {
+  const safe = (p) => api(p).catch((e) => { if (e.status === 401 || e.status === 403) throw e; return null; });
+  const [health, traffic, predictions, alerts] = await Promise.all([
+    safe('/dashboard/health'), safe('/dashboard/traffic'), safe('/dashboard/predictions'), safe('/dashboard/alerts'),
+  ]);
+  if (!health && !traffic && !predictions) throw new Error(`Gateway reachable but dashboard data is unavailable (${state.gatewayUrl})`);
+  const active = (health || []).filter((h) => (h.metrics?.request_count || 0) > 0 || (h.metrics?.rpm || 0) > 0);
+  const now = Date.now();
+  const minutes = Math.max(60, state.rangeMin);
+  const hist = {};
+  await Promise.all(active.map(async (h) => {
+    const q = `service_id=${h.service_id}&from=${encodeURIComponent(iso(now - minutes * 60000))}&to=${encodeURIComponent(iso(now + 60000))}&window=1m`;
+    try { hist[h.service_id] = await api(`/analytics/metrics/history?${q}`); } catch (_) { hist[h.service_id] = []; }
+  }));
+  return { health: health || [], traffic: traffic || [], predictions: predictions || [], alerts: alerts || [], hist, fetchedAt: now };
 }
 
-// ─── Executive KPI Calculations ───────────────────────────────
-function updateKPICards() {
-  // 1. Fleet Health Index
-  const healthList = state.lastData.health || [];
-  if (healthList.length > 0) {
-    const validScores = healthList.map((h) => h.health?.score).filter((s) => s != null);
-    const avgScore = validScores.length ? validScores.reduce((a, b) => a + b, 0) / validScores.length : 0;
-    const rounded = Math.round(avgScore * 10) / 10;
-    $('#kpi-health-value').textContent = `${rounded}%`;
-    $('#kpi-health-sub').textContent = `${validScores.length} of ${healthList.length} services reporting`;
-    $('#kpi-health-bar').style.width = `${Math.min(100, Math.max(0, avgScore))}%`;
-    $('#health-count-badge').textContent = `${healthList.length} Services Monitored`;
-  }
+function buildModel(raw) {
+  const by = (rows) => new Map((rows || []).map((r) => [r.service_id, r]));
+  const trafficBy = by(raw.traffic), predBy = by(raw.predictions);
+  const ids = new Set([...raw.health.map((h) => h.service_id), ...raw.traffic.map((t) => t.service_id)]);
+  const svcs = [...ids].map((id) => {
+    const h = raw.health.find((x) => x.service_id === id) || {};
+    const t = trafficBy.get(id) || {};
+    const p = predBy.get(id) || {};
+    const latest = h.metrics || t.latest || {};
+    const idle = !(latest.request_count > 0 || latest.rpm > 0);
+    const rows = (raw.hist[id] || []).map((r) => ({
+      t: Date.parse(r.window_start), n: r.request_count || 0,
+      p99: r.request_count > 0 ? +r.response_time_p99 : null, p95: r.request_count > 0 ? +r.response_time_p95 : null,
+      mean: r.request_count > 0 ? +r.response_time_mean : null, err: r.request_count > 0 ? +r.error_rate : null,
+      cpu: r.cpu_usage_pct != null ? +r.cpu_usage_pct : null, mem: r.memory_usage_pct != null ? +r.memory_usage_pct : null,
+    })).sort((a, b) => a.t - b.t);
+    const meta = svcMeta(id);
+    const hs = h.health || {};
+    const status = idle ? 'idle' : (STATUS[hs.status] ? hs.status : 'unknown');
+    return {
+      id, meta, idle, status, platform: meta.name === 'gateway-unresolved', latest, hist: rows, score: hs.score ?? null, components: hs.components || {},
+      forecast: t.forecast && !t.forecast.stale && t.forecast.predicted_rpm != null ? t.forecast : null,
+      forecastStale: !!(t.forecast && t.forecast.stale),
+      anomaly: p.anomaly || null, failure: p.failure || null,
+      alerts: (raw.alerts || []).filter((a) => a.service_id === id),
+    };
+  }).sort((a, b) => (a.idle - b.idle) || (a.platform - b.platform) || a.meta.name.localeCompare(b.meta.name));
 
-  // 2. Traffic Throughput & Forecast
-  const trafficList = state.lastData.traffic || [];
-  if (trafficList.length > 0) {
-    let currSum = 0;
-    let fcSum = 0;
-    trafficList.forEach((row) => {
-      if (row.latest?.rpm != null) currSum += row.latest.rpm;
-      if (row.forecast?.predicted_rpm != null) fcSum += row.forecast.predicted_rpm;
-    });
-    $('#kpi-traffic-value').textContent = `${fmt(currSum)} RPM`;
-    $('#kpi-traffic-sub').textContent = `60m Forecast: ${fmt(fcSum)} RPM (${fcSum >= currSum ? '+' : ''}${fmt(fcSum - currSum)} RPM)`;
-    const maxRpm = Math.max(100, currSum, fcSum);
-    $('#kpi-traffic-bar').style.width = `${Math.min(100, (currSum / maxRpm) * 100)}%`;
-  }
+  const active = svcs.filter((s) => !s.idle);
+  // The gateway's own telemetry is the dashboard polling itself: shown, but not part of business-traffic aggregates.
+  const biz = active.filter((s) => !s.platform);
+  const scores = biz.map((s) => s.score).filter((v) => v != null);
+  const totalRpm = biz.reduce((a, s) => a + (+s.latest.rpm || 0), 0);
+  const fcRows = biz.filter((s) => s.forecast);
+  const fcTotal = fcRows.reduce((a, s) => a + s.forecast.predicted_rpm, 0);
+  const curForFc = fcRows.reduce((a, s) => a + (+s.latest.rpm || 0), 0);
+  const reqTotal = biz.reduce((a, s) => a + (+s.latest.request_count || 0), 0);
+  const errTotal = biz.reduce((a, s) => a + (+s.latest.request_count || 0) * (+s.latest.error_rate || 0), 0);
+  const worst = biz.reduce((w, s) => ((+s.latest.response_time_p99 || 0) > (w?.v || 0) ? { v: +s.latest.response_time_p99, svc: s } : w), null);
+  // fleet series by minute
+  const byT = new Map();
+  biz.forEach((s) => s.hist.forEach((r) => {
+    const e = byT.get(r.t) || { t: r.t, n: 0, errN: 0, p99: 0 };
+    e.n += r.n; e.errN += r.n * (r.err || 0); e.p99 = Math.max(e.p99, r.p99 || 0); byT.set(r.t, e);
+  }));
+  const fleetSeries = [...byT.values()].sort((a, b) => a.t - b.t);
+  const sev = { critical: 0, high: 0, medium: 0, low: 0 };
+  (raw.alerts || []).forEach((a) => { const k = (a.severity || 'low').toLowerCase(); if (k in sev) sev[k]++; });
+  return {
+    svcs, active, biz, alerts: raw.alerts || [], fetchedAt: raw.fetchedAt, sev,
+    fleet: {
+      avgScore: scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null, reporting: scores.length,
+      totalRpm, fcTotal, fcDelta: fcRows.length ? fcTotal - curForFc : null, fcCur: curForFc,
+      errRate: reqTotal ? errTotal / reqTotal : null, worst, series: fleetSeries,
+      byStatus: biz.reduce((m, s) => ({ ...m, [s.status]: (m[s.status] || 0) + 1 }), {}),
+      stale: raw.traffic.some((t) => t.forecast?.stale) || raw.predictions.some((p) => p.failure?.stale || p.anomaly?.stale),
+    },
+  };
+}
 
-  // 3. ML Anomalies
-  const predictionsList = state.lastData.predictions || [];
-  if (predictionsList.length > 0) {
-    const anomalies = predictionsList.filter((p) => p.anomaly?.is_anomaly);
-    const highRisks = predictionsList.filter((p) => p.failure?.risk_level === 'high' || p.failure?.risk_level === 'critical');
-    $('#kpi-anomaly-value').textContent = `${anomalies.length} Anomalies`;
-    $('#kpi-anomaly-sub').textContent = `${highRisks.length} elevated risk predictions`;
-  }
-
-  // 4. Incidents & Alerts
-  const alertsList = state.lastData.alerts || [];
-  $('#kpi-alerts-value').textContent = `${alertsList.length} Open Alerts`;
-  const badgeContainer = $('#kpi-alert-badges');
-  if (badgeContainer) {
-    badgeContainer.replaceChildren();
-    const counts = { critical: 0, high: 0, medium: 0, low: 0 };
-    alertsList.forEach((a) => {
+// Narrate what changed since the last poll (feeds the activity log + toasts).
+function detectChanges() {
+  const cur = state.model, prev = state.prevModel;
+  const ids = new Set(cur.alerts.map((a) => a.id));
+  if (state.seenAlerts) {
+    cur.alerts.filter((a) => !state.seenAlerts.has(a.id)).forEach((a) => {
+      const m = svcMeta(a.service_id);
       const sev = (a.severity || 'low').toLowerCase();
-      if (counts[sev] != null) counts[sev]++;
+      const pr = a.ml_priority?.priority ? ` · ML priority ${a.ml_priority.priority}` : '';
+      logActivity('alert', `New ${sev} alert on ${m.pretty} (${a.triggering_metric})${pr}`, sev === 'critical' ? 'var(--crit)' : 'var(--warn)');
+      toast(`${cap(sev)} alert: ${m.pretty} — ${a.triggering_metric}${pr}`, sev === 'critical' || sev === 'high' ? 'err' : 'warn');
     });
-    Object.entries(counts).forEach(([sev, cnt]) => {
-      if (cnt > 0) {
-        badgeContainer.append(el('span', { class: `status ${sev}` }, `${cnt} ${sev}`));
-      }
-    });
-    if (alertsList.length === 0) {
-      badgeContainer.append(el('span', { class: 'status healthy' }, 'All Clean'));
-    }
-  }
-}
-
-// ─── Circular Score Radial SVG Generator ──────────────────────
-function createRadialScoreSVG(score, status) {
-  const validScore = score != null && !isNaN(score) ? Math.min(100, Math.max(0, score)) : 0;
-  const radius = 22;
-  const circumference = 2 * Math.PI * radius;
-  const strokeDashoffset = circumference - (validScore / 100) * circumference;
-  
-  let color = '#10b981';
-  if (status === 'warning') color = '#f59e0b';
-  else if (status === 'degraded') color = '#f97316';
-  else if (status === 'critical') color = '#ef4444';
-
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('width', '58');
-  svg.setAttribute('height', '58');
-  svg.setAttribute('viewBox', '0 0 58 58');
-
-  svg.innerHTML = `
-    <circle cx="29" cy="29" r="${radius}" fill="none" stroke="rgba(255, 255, 255, 0.08)" stroke-width="4.5" />
-    <circle cx="29" cy="29" r="${radius}" fill="none" stroke="${color}" stroke-width="4.5"
-      stroke-dasharray="${circumference}" stroke-dashoffset="${strokeDashoffset}" stroke-linecap="round" />
-  `;
-  return svg;
-}
-
-// ─── Module 1: Service Health ─────────────────────────────────
-async function loadHealth() {
-  const data = await api('/dashboard/health');
-  state.lastData.health = data;
-  const root = $('#health');
-  root.replaceChildren();
-
-  const filter = state.filterText.toLowerCase();
-
-  data.forEach((row) => {
-    const meta = getServiceMeta(row.service_id);
-    if (filter && !meta.name.toLowerCase().includes(filter) && !row.service_id.toLowerCase().includes(filter)) {
-      return;
-    }
-
-    const h = row.health || {};
-    const status = (h.status || 'unknown').toLowerCase();
-    const score = h.score != null ? Math.round(h.score) : null;
-    const comps = h.components || {};
-    const m = row.metrics || {};
-
-    // Radial Gauge
-    const radialWrap = el('div', { class: 'score-radial-wrap' },
-      createRadialScoreSVG(score, status),
-      el('span', { class: 'score-radial-num' }, score != null ? score : '—')
-    );
-
-    // Component Decomposition Bars
-    const compBars = el('div', { class: 'component-bars' },
-      el('div', { class: 'comp-bar-item' },
-        el('div', { class: 'comp-bar-label' },
-          el('span', {}, 'Latency'),
-          el('span', {}, pct(comps.latency))
-        ),
-        el('div', { class: 'comp-track' },
-          el('div', { class: 'comp-fill', style: `width: ${(comps.latency || 0) * 100}%` })
-        )
-      ),
-      el('div', { class: 'comp-bar-item' },
-        el('div', { class: 'comp-bar-label' },
-          el('span', {}, 'Error'),
-          el('span', {}, pct(comps.error))
-        ),
-        el('div', { class: 'comp-track' },
-          el('div', { class: 'comp-fill', style: `width: ${(comps.error || 0) * 100}%` })
-        )
-      ),
-      el('div', { class: 'comp-bar-item' },
-        el('div', { class: 'comp-bar-label' },
-          el('span', {}, 'Traffic'),
-          el('span', {}, pct(comps.traffic))
-        ),
-        el('div', { class: 'comp-track' },
-          el('div', { class: 'comp-fill', style: `width: ${(comps.traffic || 0) * 100}%` })
-        )
-      ),
-      el('div', { class: 'comp-bar-item' },
-        el('div', { class: 'comp-bar-label' },
-          el('span', {}, 'Resource'),
-          el('span', {}, pct(comps.resource))
-        ),
-        el('div', { class: 'comp-track' },
-          el('div', { class: 'comp-fill', style: `width: ${(comps.resource || 0) * 100}%` })
-        )
-      )
-    );
-
-    // Accent line mapping
-    let accentVar = 'var(--ok)';
-    if (status === 'warning') accentVar = 'var(--warn)';
-    else if (status === 'degraded') accentVar = 'var(--degraded)';
-    else if (status === 'critical') accentVar = 'var(--critical)';
-
-    const card = el('div', { class: 'service-card', style: `--service-accent: ${accentVar}` },
-      el('div', { class: 'service-card-top' },
-        el('div', { class: 'service-title-area' },
-          el('div', { class: 'service-icon-box' }, meta.icon),
-          el('div', {},
-            el('span', { class: 'service-name-text' }, meta.name),
-            el('span', { class: 'service-sub-id' }, meta.shortId)
-          )
-        ),
-        el('span', { class: 'status ' + status }, status)
-      ),
-      el('div', { class: 'score-cluster' },
-        radialWrap,
-        el('div', { class: 'service-meta-col' },
-          el('div', { class: 'service-meta-item' }, 'RPM: ', el('strong', {}, fmt(m.rpm || 0))),
-          el('div', { class: 'service-meta-item' }, 'Resp Time: ', el('strong', {}, `${fmt(m.response_time_mean || 0)}ms`)),
-          el('div', { class: 'service-meta-item' }, 'Success: ', el('strong', {}, pct(m.success_rate)))
-        )
-      ),
-      compBars
-    );
-
-    if (h.stale) {
-      card.append(el('div', { class: 'spark neutral' }, '⚡ Stale Cache / Fallback Active'));
-    }
-
-    root.append(card);
-  });
-
-  updateKPICards();
-}
-
-// ─── Module 2: Traffic & Forecasting ──────────────────────────
-async function loadTraffic() {
-  const data = await api('/dashboard/traffic');
-  state.lastData.traffic = data;
-  const t = $('#traffic-table');
-  t.replaceChildren(
-    el('thead', {},
-      el('tr', {},
-        el('th', {}, 'Monitored Service'),
-        el('th', { class: 'num' }, 'Current RPM'),
-        el('th', { class: 'num' }, '60-min AI Forecast'),
-        el('th', { class: 'num' }, 'Forecast Δ'),
-        el('th', {}, 'ML Model Horizon')
-      )
-    )
-  );
-
-  const filter = state.filterText.toLowerCase();
-  const body = el('tbody');
-
-  data.forEach((row) => {
-    const meta = getServiceMeta(row.service_id);
-    if (filter && !meta.name.toLowerCase().includes(filter) && !row.service_id.toLowerCase().includes(filter)) {
-      return;
-    }
-
-    const curr = row.latest?.rpm;
-    const fc = row.forecast?.predicted_rpm;
-    const delta = curr != null && fc != null ? fc - curr : null;
-
-    let sparkIcon = '·';
-    let sparkClass = 'spark neutral';
-    if (delta != null) {
-      if (delta > 0.1) {
-        sparkIcon = '↑';
-        sparkClass = 'spark up';
-      } else if (delta < -0.1) {
-        sparkIcon = '↓';
-        sparkClass = 'spark down';
-      }
-    }
-
-    const modelInfo = row.forecast?.model_mode === 'trained'
-      ? `${row.forecast.horizon_minutes || 60}m horizon (v${row.forecast.model_version?.slice(-7) || 'active'})`
-      : row.forecast?.error ? 'Warmup (requires sequence history)' : 'Standby';
-
-    body.append(
-      el('tr', {},
-        el('td', {},
-          el('div', { class: 'service-cell' },
-            el('span', { class: 'service-cell-icon' }, meta.icon),
-            el('div', {},
-              el('div', { class: 'service-cell-name' }, meta.name),
-              el('div', { class: 'service-cell-uuid' }, meta.shortId)
-            )
-          )
-        ),
-        el('td', { class: 'num' }, fmt(curr)),
-        el('td', { class: 'num' },
-          fc != null
-            ? el('div', {},
-                fmt(fc),
-                row.forecast?.confidence_interval
-                  ? el('div', {
-                      class: 'mono',
-                      style: 'font-size: 10px; color: var(--text-muted)',
-                      title: '90% prediction interval (calibrated on held-out data)',
-                    }, `90%: ${fmt(row.forecast.confidence_interval.lower)}–${fmt(row.forecast.confidence_interval.upper)}`)
-                  : null)
-            : el('span', { class: 'badge badge-subtle' }, 'Warming up')),
-        el('td', { class: 'num' },
-          delta != null
-            ? el('span', { class: sparkClass }, `${sparkIcon} ${fmt(Math.abs(delta))} RPM`)
-            : '—'
-        ),
-        el('td', { class: 'mono' }, modelInfo)
-      )
-    );
-  });
-
-  t.append(body);
-  updateKPICards();
-}
-
-// ─── Module 3: Latency Profiling ──────────────────────────────
-async function loadLatency() {
-  const data = await api('/dashboard/latency');
-  state.lastData.latency = data;
-  const t = $('#latency-table');
-  t.replaceChildren(
-    el('thead', {},
-      el('tr', {},
-        el('th', {}, 'Monitored Service'),
-        el('th', { class: 'num' }, 'Mean Latency'),
-        el('th', { class: 'num' }, 'P95 Latency'),
-        el('th', { class: 'num' }, 'P99 Latency'),
-        el('th', {}, 'Latency Spectrum')
-      )
-    )
-  );
-
-  const filter = state.filterText.toLowerCase();
-  const body = el('tbody');
-
-  data.forEach((row) => {
-    const meta = getServiceMeta(row.service_id);
-    if (filter && !meta.name.toLowerCase().includes(filter) && !row.service_id.toLowerCase().includes(filter)) {
-      return;
-    }
-
-    const mean = row.mean || 0;
-    const p95 = row.p95 || 0;
-    const p99 = row.p99 || 0;
-
-    const maxVal = Math.max(100, p99, 500);
-    const p99Percent = Math.min(100, (p99 / maxVal) * 100);
-    const isHigh = p99 > 350;
-
-    body.append(
-      el('tr', {},
-        el('td', {},
-          el('div', { class: 'service-cell' },
-            el('span', { class: 'service-cell-icon' }, meta.icon),
-            el('div', {},
-              el('div', { class: 'service-cell-name' }, meta.name),
-              el('div', { class: 'service-cell-uuid' }, meta.shortId)
-            )
-          )
-        ),
-        el('td', { class: 'num' }, `${fmt(mean)} ms`),
-        el('td', { class: 'num' }, `${fmt(p95)} ms`),
-        el('td', { class: 'num' },
-          el('strong', { style: isHigh ? 'color: var(--critical)' : 'color: #fff' }, `${fmt(p99)} ms`)
-        ),
-        el('td', {},
-          el('div', { class: 'latency-stack' },
-            el('div', { class: 'latency-bar-meter' },
-              el('div', {
-                class: `latency-bar-inner ${isHigh ? 'high' : ''}`,
-                style: `width: ${Math.max(4, p99Percent)}%`
-              })
-            ),
-            el('span', { class: 'mono' }, p99 < 150 ? 'Optimal' : p99 < 400 ? 'Moderate' : 'High')
-          )
-        )
-      )
-    );
-  });
-
-  t.append(body);
-}
-
-// ─── Module 4: ML Predictions & Risk ──────────────────────────
-async function loadPredictions() {
-  const data = await api('/dashboard/predictions');
-  state.lastData.predictions = data;
-  const t = $('#predictions-table');
-  t.replaceChildren(
-    el('thead', {},
-      el('tr', {},
-        el('th', {}, 'Monitored Service'),
-        el('th', { class: 'num' }, 'Anomaly Score'),
-        el('th', {}, 'Anomaly Flag'),
-        el('th', { class: 'num' }, 'Failure Probability'),
-        el('th', {}, 'Risk Severity'),
-        el('th', {}, 'Feature Explainability')
-      )
-    )
-  );
-
-  const filter = state.filterText.toLowerCase();
-  const body = el('tbody');
-
-  data.forEach((row) => {
-    const meta = getServiceMeta(row.service_id);
-    if (filter && !meta.name.toLowerCase().includes(filter) && !row.service_id.toLowerCase().includes(filter)) {
-      return;
-    }
-
-    const a = row.anomaly || {};
-    const f = row.failure || {};
-    const risk = (f.risk_level || 'low').toLowerCase();
-    const scoreVal = a.anomaly_score != null ? Math.min(1, Math.max(0, a.anomaly_score)) : 0;
-    const scorePercent = Math.round(scoreVal * 100);
-
-    const contribFeatures = f.contributing_features || [];
-
-    const featureBtn = el(
-      'button',
-      {
-        class: 'feature-chip-btn',
-        onclick: () => showFeatureModal(meta.name, contribFeatures, f.risk_level),
-      },
-      `🔍 Factors (${contribFeatures.length || 'Base'})`
-    );
-
-    body.append(
-      el('tr', {},
-        el('td', {},
-          el('div', { class: 'service-cell' },
-            el('span', { class: 'service-cell-icon' }, meta.icon),
-            el('div', {},
-              el('div', { class: 'service-cell-name' }, meta.name),
-              el('div', { class: 'service-cell-uuid' }, meta.shortId)
-            )
-          )
-        ),
-        el('td', { class: 'num' },
-          el('div', { class: 'anomaly-meter-wrap' },
-            el('span', { class: 'mono' }, fmt(a.anomaly_score, 3)),
-            el('div', { class: 'anomaly-track' },
-              el('div', {
-                class: `anomaly-fill ${a.is_anomaly ? 'alert' : ''}`,
-                style: `width: ${scorePercent}%`
-              })
-            )
-          )
-        ),
-        el('td', {},
-          a.is_anomaly
-            ? el('span', { class: 'status critical' }, 'Anomaly Detected')
-            : el('span', { class: 'status healthy' }, 'Normal')
-        ),
-        el('td', { class: 'num' },
-          f.failure_probability != null
-            ? el('strong', {}, pct(f.failure_probability))
-            : el('span', { class: 'badge badge-subtle' }, 'Warming up')
-        ),
-        el('td', {}, el('span', { class: 'status ' + risk }, risk)),
-        el('td', {}, featureBtn)
-      )
-    );
-  });
-
-  t.append(body);
-  updateKPICards();
-}
-
-// ─── Feature Explainability Modal ─────────────────────────────
-function showFeatureModal(serviceName, features, riskLevel) {
-  const modal = $('#detail-modal');
-  const title = $('#modal-title');
-  const content = $('#modal-content');
-  title.textContent = `SHAP Factors · ${serviceName} (${riskLevel || 'Normal'} risk)`;
-  content.replaceChildren();
-
-  if (!features || features.length === 0) {
-    content.append(
-      el('p', { style: 'color: var(--text-muted)' },
-        'No external feature contributions flagged. Operating within baseline statistical variance.'
-      )
-    );
-  } else if (features.length === 1 && features[0].feature === 'ongoing_failure') {
-    content.append(
-      el('p', {},
-        'The latest windows already breach the failure definition (P99 > 2s or error rate > 10% ' +
-        'for 5+ consecutive minutes). This service is failing now.'
-      )
-    );
-  } else {
-    // Per-prediction SHAP values in log-odds: positive raises failure risk,
-    // negative lowers it. Bars are scaled to the largest magnitude shown.
-    const maxAbs = Math.max(...features.map((f) => Math.abs(f.contribution || 0)), 1e-9);
-    features.forEach((feat) => {
-      const v = feat.contribution || 0;
-      const width = Math.round((Math.abs(v) / maxAbs) * 100);
-      const raises = v > 0;
-      content.append(
-        el('div', { class: 'contrib-bar-row' },
-          el('div', { class: 'contrib-label' },
-            el('span', { style: 'font-weight: 600; color: #fff' }, feat.feature),
-            el('span', { class: 'mono' },
-              `${raises ? '+' : '−'}${Math.abs(v).toFixed(3)} ${raises ? '↑ risk' : '↓ risk'}`)
-          ),
-          el('div', { class: 'contrib-track' },
-            el('div', {
-              class: 'contrib-fill',
-              style: `width: ${Math.max(4, width)}%; background: ${raises ? 'var(--critical)' : 'var(--ok)'}`,
-            })
-          )
-        )
-      );
+    [...state.seenAlerts].filter((id) => !ids.has(id)).forEach((id) => {
+      const a = (state.prevModel?.alerts || []).find((x) => x.id === id);
+      logActivity('resolved', `Alert resolved${a ? ` on ${svcMeta(a.service_id).pretty} (${a.triggering_metric})` : ''}`, 'var(--good)');
     });
   }
-
-  modal.classList.remove('hidden');
-}
-
-// ─── Module 5: Incidents & Alerts ─────────────────────────────
-async function loadAlerts() {
-  const data = await api('/dashboard/alerts');
-  state.lastData.alerts = data;
-  const t = $('#alerts-table');
-
-  if (!data.length) {
-    t.replaceChildren(
-      el('caption', { style: 'padding: 24px; color: var(--ok); text-align: center; font-size: 13.5px;' },
-        '✓ All systems optimal — zero active incidents reported'
-      )
-    );
-    updateKPICards();
-    return;
-  }
-
-  t.replaceChildren(
-    el('thead', {},
-      el('tr', {},
-        el('th', {}, 'Incident Time'),
-        el('th', {}, 'Service'),
-        el('th', {}, 'Trigger Metric'),
-        el('th', {}, 'Raw Severity'),
-        el('th', {}, 'AI ML Prioritization'),
-        el('th', {}, 'Incident Description'),
-        el('th', {}, 'Triage')
-      )
-    )
-  );
-
-  const filter = state.filterText.toLowerCase();
-  const body = el('tbody');
-
-  data.forEach((a) => {
-    const meta = getServiceMeta(a.service_id);
-    if (filter && !meta.name.toLowerCase().includes(filter) && !a.message?.toLowerCase().includes(filter)) {
-      return;
+  state.seenAlerts = ids;
+  if (!prev) { logActivity('info', 'Dashboard connected — streaming live telemetry', 'var(--accent)'); return; }
+  cur.svcs.forEach((s) => {
+    const p = prev.svcs.find((x) => x.id === s.id);
+    if (!p) return;
+    s.changed = null;
+    if (p.status !== s.status && !s.idle && !p.idle) {
+      const worse = ['healthy', 'warning', 'degraded', 'critical'].indexOf(s.status) > ['healthy', 'warning', 'degraded', 'critical'].indexOf(p.status);
+      logActivity('status', `${s.meta.pretty} health ${STATUS[p.status].label} → ${STATUS[s.status].label}${s.score != null ? ` (${Math.round(s.score)})` : ''}`, STATUS[s.status].color);
+      s.changed = worse ? 'var(--crit)' : 'var(--good)';
     }
-
-    const mlP = a.ml_priority?.priority || '—';
-    const confidence = a.ml_priority?.confidence != null ? pct(a.ml_priority.confidence) : '';
-    const sev = (a.severity || 'medium').toLowerCase();
-
-    // Trigger icon
-    let triggerIcon = '⚡';
-    if (a.triggering_metric === 'error_rate') triggerIcon = '⚠️';
-    else if (a.triggering_metric === 'availability') triggerIcon = '🔌';
-
-    body.append(
-      el('tr', {},
-        el('td', { class: 'mono', title: a.opened_at }, timeAgo(a.opened_at)),
-        el('td', {},
-          el('div', { class: 'service-cell' },
-            el('span', { class: 'service-cell-icon' }, meta.icon),
-            el('span', { class: 'service-cell-name' }, meta.name)
-          )
-        ),
-        el('td', {},
-          el('span', { class: 'badge badge-subtle' }, `${triggerIcon} ${a.triggering_metric || 'threshold'}`)
-        ),
-        el('td', {}, el('span', { class: 'status ' + sev }, a.severity || '—')),
-        el('td', {},
-          el('div', { style: 'display: flex; align-items: center; gap: 6px;' },
-            el('span', { class: 'status ' + mlP.toLowerCase() }, mlP),
-            confidence ? el('span', { class: 'mono', style: 'font-size: 10px;' }, `(${confidence})`) : null
-          )
-        ),
-        el('td', { style: 'max-width: 320px; font-weight: 500;' }, a.message),
-        el('td', {}, triageControls(a))
-      )
-    );
+    const pr = p.failure?.risk_level, cr = s.failure?.risk_level;
+    if (pr && cr && pr !== cr && ['high', 'critical'].includes(cr)) {
+      logActivity('risk', `${s.meta.pretty} failure risk rose to ${cap(cr)} (${fmtPct(s.failure.failure_probability, 0)})`, RISK_COLOR[cr]);
+      s.changed = s.changed || RISK_COLOR[cr];
+    }
+    if (!p.anomaly?.is_anomaly && s.anomaly?.is_anomaly) {
+      logActivity('anomaly', `Anomaly detected on ${s.meta.pretty} (score ${(+s.anomaly.anomaly_score).toFixed(2)})`, 'var(--s5)');
+      s.changed = s.changed || 'var(--s5)';
+    }
   });
-
-  t.append(body);
-  updateKPICards();
 }
 
-// ─── Orchestration & Refresh ──────────────────────────────────
-const LOADERS = {
-  health: loadHealth,
-  traffic: loadTraffic,
-  latency: loadLatency,
-  predictions: loadPredictions,
-  alerts: loadAlerts,
-};
-
-async function refresh(name) {
-  if (!state.token) {
-    setStatus('Sign in to stream telemetry', 'err');
-    return;
-  }
-  setStatus(`Syncing ${name}…`);
-  try {
-    await LOADERS[name]();
-    setStatus(`Updated ${name} @ ${new Date().toLocaleTimeString()}`, 'ok');
-  } catch (e) {
-    console.error(e);
-    setStatus(`${name} sync failed: ${e.message}`, 'err');
-  }
-}
-
+// ─── refresh loop ────────────────────────────────────────────
 async function refreshAll() {
-  if (!state.token) {
-    setStatus('Sign in to stream telemetry', 'err');
-    return;
-  }
-  const btn = $('#refresh-all');
-  if (btn) btn.classList.add('spinning');
-  setStatus('Syncing all platform modules…');
-
-  const results = await Promise.allSettled(Object.keys(LOADERS).map((key) => LOADERS[key]()));
-  if (btn) btn.classList.remove('spinning');
-
-  const now = new Date();
-  $('#last-sync-time').textContent = `Last sync: ${now.toLocaleTimeString()}`;
-  state.countdown = state.autoSyncSeconds;
-
-  const failed = results.filter((r) => r.status === 'rejected');
-  if (failed.length === 0) {
-    setStatus(`Full telemetry stream synced @ ${now.toLocaleTimeString()}`, 'ok');
-    showToast('Platform telemetry refreshed', 'ok');
-  } else {
-    setStatus(`Synced with ${failed.length} warning(s)`, 'err');
-  }
-}
-
-// ─── Auto-sync Scheduler ──────────────────────────────────────
-function resetAutoSyncTimer() {
-  if (state.timerInterval) clearInterval(state.timerInterval);
-  if (state.autoSyncSeconds <= 0) {
-    $('#refresh-timer-bar').style.width = '0%';
-    return;
-  }
-  state.countdown = state.autoSyncSeconds;
-  state.timerInterval = setInterval(() => {
-    if (state.countdown <= 0) {
-      state.countdown = state.autoSyncSeconds;
-      refreshAll();
-    } else {
-      state.countdown--;
-      const percent = (state.countdown / state.autoSyncSeconds) * 100;
-      $('#refresh-timer-bar').style.width = `${percent}%`;
+  if (state.loading || !state.token) return;
+  state.loading = true; setStatus('Syncing…');
+  $$('.card').forEach((c) => c.classList.add('loading'));
+  try {
+    const raw = await fetchAll();
+    state.raw = raw; state.prevModel = state.model; state.model = buildModel(raw);
+    if (params.get('svc') && !state.svcParamApplied) {
+      state.svcParamApplied = true;
+      state.selectedSvc = state.model.svcs.find((s) => s.meta.name === params.get('svc'))?.id || state.selectedSvc;
     }
-  }, 1000);
-}
-
-// ─── Ping Gateway Tester ──────────────────────────────────────
-async function testGateway() {
-  const start = performance.now();
-  try {
-    const res = await fetch(`${state.gatewayUrl}/actuator/health`, { method: 'GET' }).catch(() => null)
-      || await fetch(`${state.gatewayUrl}/`, { method: 'GET' });
-    const elapsed = Math.round(performance.now() - start);
-    showToast(`Gateway responded in ${elapsed}ms`, 'ok');
-    $('#gateway-indicator').textContent = `Gateway: Connected (${elapsed}ms)`;
-    $('#gateway-indicator').style.color = 'var(--ok)';
-  } catch (err) {
-    showToast(`Gateway ping error: ${err.message}`, 'err');
-    $('#gateway-indicator').textContent = `Gateway: Unreachable`;
-    $('#gateway-indicator').style.color = 'var(--critical)';
-  }
-}
-
-// ─── Open a Manual / Demo Alert ───────────────────────────────
-async function triggerSeedAlerts() {
-  const serviceId = (state.lastData.health || [])[0]?.service_id
-    || '11111111-1111-1111-1111-111111111111';
-  try {
-    await request('POST', '/analytics/alerts', {
-      service_id: serviceId,
-      triggering_metric: 'latency',
-      severity: 'high',
-      message: 'Manually opened demo alert — P99 latency under investigation',
-    });
-    showToast('Demo alert opened', 'ok');
+    if (!state.selectedSvc || !state.model.svcs.some((s) => s.id === state.selectedSvc)) {
+      state.selectedSvc = (state.model.active[0] || state.model.svcs[0])?.id || null;
+    }
+    detectChanges();
+    state.lastOk = Date.now(); state.lastErr = null; state.firstLoad = false;
+    if (state.view === 'demo') await pollSim();
+    renderAll(); setStatus(`Synced ${clock()}`, 'ok');
   } catch (e) {
-    // 403 = signed-in role may not create alerts (ADMIN / DEVELOPER only).
-    showToast(`Could not open alert: ${e.message}`, 'err');
+    if (e.status === 401 || e.status === 403) { showLogin('Please sign in again.'); }
+    state.lastErr = e; setStatus(e.message, 'err');
+    if (state.firstLoad) toast(e.message, 'err');
+  } finally {
+    state.loading = false; $$('.card').forEach((c) => c.classList.remove('loading')); updateLive();
   }
-  await loadAlerts();
+}
+function startSync() {
+  stopSync();
+  if (state.syncSec > 0) state.syncTimer = setInterval(refreshAll, state.syncSec * 1000);
+}
+function stopSync() { clearInterval(state.syncTimer); state.syncTimer = null; }
+
+function updateLive() {
+  const pill = $('#live-pill'), txt = $('#live-text');
+  if (!pill) return;
+  let cls = '', text = 'Connecting…';
+  if (state.lastErr && !state.lastOk) { cls = 'err'; text = 'Gateway unreachable'; }
+  else if (state.lastOk) {
+    const age = Math.round((Date.now() - state.lastOk) / 1000);
+    const limit = Math.max(30, state.syncSec * 3);
+    if (state.lastErr) { cls = 'err'; text = `Disconnected · last data ${age}s ago`; }
+    else if (state.syncSec === 0) { cls = 'stale'; text = `Paused · data ${age}s old`; }
+    else if (age > limit) { cls = 'stale'; text = `Stale · ${age}s ago`; }
+    else { cls = 'ok'; text = `Live · updated ${age < 2 ? 'just now' : `${age}s ago`}`; }
+  }
+  pill.className = `live-pill ${cls}`; txt.textContent = text;
 }
 
-// ─── Alert Triage (operator feedback → ML training labels) ────
-async function triageAlert(alertId, change) {
+// ─── presenter simulator control ─────────────────────────────
+async function simFetch(path, opts = {}) {
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 2500);
+  try { return await fetch(`${state.simUrl}${path}`, { ...opts, signal: ctl.signal }); } finally { clearTimeout(to); }
+}
+async function pollSim() {
   try {
-    await request('PATCH', `/analytics/alerts/${alertId}`, change);
-    showToast(change.closed ? 'Alert resolved' : `Priority set to ${change.priority}`, 'ok');
-  } catch (e) {
-    showToast(`Triage failed: ${e.message}`, 'err');
-  }
-  await loadAlerts();
+    const r = await simFetch('/status');
+    if (!r.ok) throw new Error(String(r.status));
+    state.sim = { ok: true, data: await r.json() };
+  } catch (_) { state.sim = { ok: false, data: null }; }
+}
+async function injectFault(service, scenario) {
+  try {
+    const r = await simFetch('/inject', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ service, scenario }) });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+    const pretty = scenario === 'clear' ? 'Faults cleared' : `Injected "${scenario.replace('_', ' ')}"`;
+    const m = SLOT[service] ? prettyName(service) : service;
+    logActivity('presenter', `Presenter: ${pretty}${scenario === 'clear' && service === 'all' ? '' : ` on ${m}`}`, 'var(--s6)');
+    toast(`${pretty} — ${m}. Watch the dashboard react.`, 'ok');
+    if (scenario !== 'clear' && state.syncSec !== 5) { setSync(5); toast('Refresh interval set to 5 s for the demo', 'info'); }
+    await pollSim(); renderAll(); setTimeout(refreshAll, 4000);
+  } catch (e) { toast(`Could not reach the simulator: ${e.message}`, 'err'); }
 }
 
-function triageControls(a) {
-  const select = el('select', {
-    class: 'triage-select',
-    title: 'Set the priority this alert actually deserves (used to retrain the ML prioritizer)',
-    onchange: (ev) => ev.target.value && triageAlert(a.id, { priority: ev.target.value }),
-  },
-    el('option', { value: '' }, a.priority ? `✓ ${a.priority}` : 'Set priority…'),
-    ...['low', 'medium', 'high', 'critical'].map((p) => el('option', { value: p }, p))
-  );
-  const resolve = el('button', {
-    class: 'btn btn-outline btn-xs',
-    onclick: () => triageAlert(a.id, { closed: true }),
-  }, 'Resolve');
-  return el('div', { style: 'display: flex; gap: 6px; align-items: center;' }, select, resolve);
+// ─── view switching & boot ───────────────────────────────────
+function setView(v) {
+  state.view = v;
+  $$('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  $$('.view').forEach((s) => s.classList.toggle('hidden', s.id !== `view-${v}`));
+  history.replaceState(null, '', `?view=${v}${state.selectedSvc && v === 'services' ? `&svc=${svcMeta(state.selectedSvc).name}` : ''}`);
+  if (v === 'demo') pollSim().then(renderAll); else renderAll();
+  window.scrollTo({ top: 0 });
+}
+function setSync(sec) {
+  state.syncSec = sec; $('#sync-select').value = String(sec); startSync(); updateLive();
+}
+function selectService(id, goto = true) {
+  state.selectedSvc = id;
+  if (goto) setView('services'); else renderAll();
 }
 
-// ─── Tab Switching & Section Filter ───────────────────────────
-function setupTabs() {
-  $$('.tab-btn').forEach((tab) => {
-    tab.addEventListener('click', () => {
-      $$('.tab-btn').forEach((t) => t.classList.remove('active'));
-      tab.classList.add('active');
-      const target = tab.dataset.tab;
-      state.activeTab = target;
-
-      const sections = $$('[data-section]');
-      if (target === 'all') {
-        sections.forEach((s) => s.classList.remove('hidden'));
-      } else {
-        sections.forEach((s) => {
-          if (s.dataset.section === target) {
-            s.classList.remove('hidden');
-          } else {
-            s.classList.add('hidden');
-          }
-        });
-      }
-    });
-  });
+async function start() {
+  showApp();
+  try { (await api('/registry/services')).forEach((s) => state.registry.set(s.id, s)); } catch (_) { /* names fall back to ids */ }
+  await refreshAll();
+  startSync();
 }
 
-// ─── Event Listeners & Bootstrapping ──────────────────────────
 function init() {
-  // Refresh buttons
-  $$('[data-refresh]').forEach((btn) => {
-    btn.addEventListener('click', () => refresh(btn.dataset.refresh));
-  });
-  $('#refresh-all').addEventListener('click', refreshAll);
-
-  // Auth
-  $('#login').addEventListener('click', login);
-  const logoutBtn = $('#logout');
-  if (logoutBtn) logoutBtn.addEventListener('click', logout);
-
-  // Gateway URL change
-  $('#gateway-url').addEventListener('change', (e) => {
-    state.gatewayUrl = e.target.value.trim();
-    sessionStorage.setItem('iapi_gw', state.gatewayUrl);
-    testGateway();
-  });
   $('#gateway-url').value = state.gatewayUrl;
-
-  const testGwBtn = $('#test-gateway-btn');
-  if (testGwBtn) testGwBtn.addEventListener('click', testGateway);
-
-  // Auto-sync selector
-  $('#auto-refresh-select').addEventListener('change', (e) => {
-    state.autoSyncSeconds = parseInt(e.target.value, 10);
-    resetAutoSyncTimer();
-    showToast(`Auto-sync set to ${state.autoSyncSeconds === 0 ? 'Manual' : state.autoSyncSeconds + 's'}`, 'info');
+  $('#gateway-url').addEventListener('change', (e) => {
+    state.gatewayUrl = e.target.value.trim().replace(/\/$/, ''); sessionStorage.setItem('iapi_gw', state.gatewayUrl); toast(`Gateway set to ${state.gatewayUrl}`, 'info');
   });
-
-  // Seed demo alerts
-  const seedBtn = $('#btn-seed-alerts');
-  if (seedBtn) seedBtn.addEventListener('click', triggerSeedAlerts);
-
-  // Search filter
-  const filterInput = $('#service-filter');
-  if (filterInput) {
-    filterInput.addEventListener('input', (e) => {
-      state.filterText = e.target.value.trim();
-      loadHealth();
-      loadTraffic();
-      loadLatency();
-      loadPredictions();
-      loadAlerts();
-    });
-  }
-
-  // Modal close
-  $('#modal-close').addEventListener('click', () => {
-    $('#detail-modal').classList.add('hidden');
-  });
-  $('#detail-modal').addEventListener('click', (e) => {
-    if (e.target.id === 'detail-modal') {
-      $('#detail-modal').classList.add('hidden');
-    }
-  });
+  $('#login-form').addEventListener('submit', (e) => { e.preventDefault(); login($('#username').value.trim(), $('#password').value); });
+  $('#logout').addEventListener('click', logout);
+  $('#refresh-btn').addEventListener('click', refreshAll);
+  $$('.nav-btn').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+  $('#range-select').addEventListener('change', (e) => { state.rangeMin = +e.target.value; refreshAll(); });
+  $('#sync-select').addEventListener('change', (e) => setSync(+e.target.value));
+  $('#present-btn').addEventListener('click', togglePresent);
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      $('#detail-modal').classList.add('hidden');
-    }
+    if (e.target.matches('input, select, textarea') || e.ctrlKey || e.metaKey || e.altKey || !state.token) return;
+    const views = { 1: 'overview', 2: 'services', 3: 'pipeline', 4: 'demo' };
+    if (views[e.key]) setView(views[e.key]);
+    else if (e.key.toLowerCase() === 'r') refreshAll();
+    else if (e.key.toLowerCase() === 'p') togglePresent();
   });
+  let rz; new ResizeObserver(() => { clearTimeout(rz); rz = setTimeout(() => state.model && redrawCharts(), 120); }).observe($('#main'));
+  setInterval(() => { updateLive(); tickCountdowns(); }, 1000);
 
-  // Keyboard shortcut (R to refresh)
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'r' || e.key === 'R') {
-      if (document.activeElement?.tagName !== 'INPUT') {
-        e.preventDefault();
-        refreshAll();
-      }
-    }
-  });
-
-  setupTabs();
-  resetAutoSyncTimer();
-
-  // Initial Auth Check
-  if (state.token) {
-    updateAuthUI(true, 'admin');
-    refreshAll();
-  } else {
-    // Attempt auto-login with default seeded demo credentials
-    login();
+  if (params.get('range')) { state.rangeMin = +params.get('range'); $('#range-select').value = String(state.rangeMin); }
+  if (params.get('present') === '1') togglePresent(true);
+  const wanted = params.get('view');
+  if (wanted && ['overview', 'services', 'pipeline', 'demo'].includes(wanted)) {
+    state.view = wanted;
+    $$('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === wanted));
+    $$('.view').forEach((s) => s.classList.toggle('hidden', s.id !== `view-${wanted}`));
   }
+  if (state.token) start();
+  else if (params.get('autologin') === '1') login($('#username').value, $('#password').value);
+  else showLogin('');
 }
-
+function togglePresent(force) {
+  const on = typeof force === 'boolean' ? force : !document.documentElement.classList.contains('present');
+  document.documentElement.classList.toggle('present', on);
+  $('#present-btn').setAttribute('aria-pressed', String(on));
+  $('#present-btn').textContent = on ? 'Exit present' : 'Present';
+  if (state.model) setTimeout(redrawCharts, 50);
+}
 document.addEventListener('DOMContentLoaded', init);

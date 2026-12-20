@@ -20,6 +20,7 @@ from uuid import UUID
 
 import numpy as np
 import pandas as pd
+from statistics import NormalDist
 
 
 # ─── Service profile ────────────────────────────────────────────
@@ -231,6 +232,39 @@ def _load_to_error_rate(rpm: np.ndarray, prof: ServiceProfile, rng: np.random.Ge
     return np.clip(base + jitter, 0.0, 1.0)
 
 
+# ─── Per-window sampling noise ──────────────────────────────────
+# A minute with n requests does not show its *true* error probability or latency
+# quantiles; it shows a sample of n. Ignoring this makes training data
+# unrealistically smooth (error rate ±0.2pp), so a model learns "error rate above
+# 1.5% == failure" and then false-alarms on a real low-traffic service whose
+# per-minute error rate is 0-5% by chance. Latency is lognormal with the shape
+# the live simulator uses: p99 / median = 3.38, mean = 0.34 p99, p95 = 0.70 p99.
+LATENCY_SIGMA = 0.524
+_Z99 = 2.3263
+_PPF = np.vectorize(NormalDist().inv_cdf)
+
+
+def _sample_window_stats(
+    n: np.ndarray, p99_target: np.ndarray, err_prob: np.ndarray, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return sampled (mean, p95, p99, error_rate) for windows of ``n`` requests."""
+    n = np.maximum(n, 1)
+    error_rate = rng.binomial(n, np.clip(err_prob, 0.0, 1.0)) / n
+    mu = np.log(np.maximum(p99_target, 1.0)) - _Z99 * LATENCY_SIGMA
+
+    def order_stat(q: float) -> np.ndarray:  # sample quantile q of n lognormal draws
+        k = np.clip(np.ceil(q * n).astype(int), 1, n)
+        u = np.clip(rng.beta(k, n - k + 1), 1e-9, 1 - 1e-9)
+        return np.exp(mu + LATENCY_SIGMA * _PPF(u))
+
+    p99 = order_stat(0.99)
+    p95 = np.minimum(order_stat(0.95), p99)
+    true_mean = np.exp(mu + LATENCY_SIGMA**2 / 2)
+    sd = true_mean * np.sqrt(np.exp(LATENCY_SIGMA**2) - 1.0)
+    mean = np.clip(rng.normal(true_mean, sd / np.sqrt(n)), 1.0, None)
+    return mean, p95, p99, error_rate
+
+
 def simulate_service(
     prof: ServiceProfile,
     start: datetime,
@@ -340,6 +374,11 @@ def simulate_service(
     mem_usage = np.clip(mem_usage, 5.0, 98.0)
 
     request_count = np.round(rpm).astype(int)
+    # Everything above is the *true* state of the service (incl. injected faults);
+    # what the metrics table records is a finite sample of it.
+    latency_mean, latency_p95, latency_p99, error_rate = _sample_window_stats(
+        request_count, latency_p99, error_rate, rng
+    )
     success_rate = 1.0 - error_rate
 
     window_start = timestamps.tz_convert("UTC").to_pydatetime()
