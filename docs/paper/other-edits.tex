@@ -1,0 +1,176 @@
+% Other passages that contradict the new results section or the current code.
+% Each block says what it replaces.
+
+% ================= Abstract =================
+% Replace "trained on 30 days of synthetic telemetry (approximately 216,000
+% request records across five services), and evaluated end-to-end. We report
+% training results for all five ML modules," with:
+trained on 30 days of synthetic telemetry (216{,}000 one-minute metric windows
+across five services), and evaluated end-to-end. Against simple baselines over
+five random seeds, the learned models forecast traffic with 7.5--8.7\% MAPE,
+detect 90\% of injected anomalous minutes at 43\% precision, and prioritize
+alerts with a macro F1 of 0.64 against 0.55 for a rule. Failure prediction
+reaches 79\% precision at 39\% recall, and depends on the gradual precursors
+present in the simulator.
+
+% ============ Introduction, last contribution bullet ============
+% "216,000 records" -> "216,000 one-minute metric windows"
+
+% ================= IV-A, first paragraph =================
+% Replace "generating 216k request level records used to derive the training
+% set for all five modules." with:
+giving 216{,}000 one-minute metric windows from which the training sets of the
+learned modules are derived.
+
+% ================= IV-B, "Model." and "Result." =================
+% Service identity is not a model feature. Replace "(hour, day, service
+% identity)" with "(hour, day, latency, error rate and resource usage)".
+% Replace the Result paragraph with:
+\textbf{Result.} MAPE is 7.5--8.7\% across the four horizons
+(Table~\ref{tab:traffic}).
+
+% ================= IV-C =================
+% Replace "Label engineering", "Model" and "Result" with:
+\textbf{Label engineering.} A minute is positive if a failure starts within the
+following 30 minutes. Minutes inside an ongoing failure are excluded, so the
+model cannot score well by detecting a failure already in progress. The rare
+positive class is weighted by $\sqrt{N_{\mathrm{neg}}/N_{\mathrm{pos}}}$ through
+\texttt{scale\_pos\_weight}.
+
+\textbf{Model.} A shallow XGBoost classifier (200 trees of depth 3) whose
+decision threshold maximises F$_{1.5}$ on a validation slice. Besides the
+features of Table~II it uses, for latency, error rate, CPU and memory, the 5-
+and 15-minute means and the rise of the 5-minute mean above the 60-minute mean.
+
+\textbf{Result.} Precision 0.79, recall 0.39 and PR-AUC 0.42 on average
+(Table~\ref{tab:failure}); the limits of this result are discussed with the
+table.
+
+% Also in IV-C "Problem formulation": write $>$ instead of a bare ">" in text
+% mode. It currently prints as an inverted question mark ("P99 latency ¿ 2 s").
+
+% ================= IV-D =================
+% Replace "Threshold selection" and "Result" with:
+\textbf{Threshold selection.} The contamination value is chosen by F1 on a
+chronological validation slice that follows the data the forest was fitted on.
+It was 0.02 for every seed.
+
+\textbf{Result.} Recall 0.90, precision 0.43 and a false-positive rate of 1.3\%
+on the test slice (Table~\ref{tab:anomaly}).
+
+% ================= IV-E, after equation (1) =================
+% Add the definitions of the four signals:
+The error signal is one minus the error rate. The latency signal falls linearly
+from one at 0~ms to zero at 5~s P99. Traffic stability is
+$1-\mathrm{clip}((c-0.15)/0.65,\,0,\,1)$, where $c$ is the coefficient of
+variation of per-minute request counts over the last hour (at least 10 points).
+The resource signal is one up to 60\% utilisation and falls linearly to zero at
+95\%, using the higher of CPU and memory.
+
+% ================= IV-F =================
+% Replace "Features.", "Model." (including the labelling rules), "Result." with:
+\textbf{Features.} Triggering metric, hour of day, number of alerts on the
+service in the previous 24 hours, current health score, whether the failure
+model is predicting a failure, and whether the service handles payments or
+authentication.
+
+\textbf{Model.} A Random Forest trained on alerts labelled by outcome. An alert
+resolved within 3 minutes is Low; one resolved before 5 minutes is Medium; one
+lasting 5 minutes or more is High, or Critical if the error rate exceeded 20\%
+or P99 exceeded 4~s. Alerts on payment and authentication services are raised
+one level.
+
+\textbf{Result.} Macro F1 0.64 and accuracy 79\%, against 0.55 and 76\% for the
+rule baseline (Table~\ref{tab:alerts}).
+
+% ================= VII-A =================
+% Replace "The relatively poor failure-prediction and anomaly-detection results
+% ... observed in production incidents." with:
+The simulator was written and revised by the authors, so these results show that
+the models learn the patterns it generates and are not independent validation.
+This matters most for failure prediction, which works only when failures have
+the gradual precursors we added.
+
+% ================= VII-B =================
+% Replace the whole subsection text with:
+CPU and memory usage require a host-level agent or sidecar, which the reference
+deployment does not have. In our experiments and demonstration the traffic
+simulator supplies synthetic values in its place, and these are coupled to the
+injected faults. Removing them lowers anomaly-detection F1 from 0.58 to 0.55 and
+leaves failure prediction essentially unchanged.
+
+% ================= IX, Conclusion =================
+% Replace "Traffic forecasting and alert prioritization achieve strong results
+% ... for near-term improvement." with:
+On synthetic data, traffic forecasting comes close to the simulator's noise
+floor (7.5--8.7\% MAPE), anomaly detection finds 90\% of anomalous minutes at
+modest precision, and alert prioritization improves on a rule baseline (macro F1
+0.64 against 0.55). Failure prediction raises few false alarms but recognises
+only simulated gradual degradation, not abrupt failures.
+
+% =====================================================================
+% Errors in the architecture text and references (independent of results)
+% =====================================================================
+
+% ================= III-C, idempotent writes =================
+% Replace "a hash of the composite key (service id, endpoint, timestamp)" with:
+a hash of the event identifier, service identifier, endpoint, HTTP method,
+timestamp, status code and user identifier
+
+% ============ III-D, last sentence, and IV-A, first sentence ============
+% The ML service does not call the Analytics history endpoint for training.
+% III-D: drop "that the ML Service uses to retrieve training data".
+% IV-A: replace "Training data is derived from the historic metrics endpoint of
+% the Analytics Service." with:
+Training data is read from the \texttt{metrics} table that the Analytics Service
+populates.
+
+% ================= III-E =================
+% Replace "so that the Dashboard Service can subscribe to it and cache the
+% latest prediction per service instead of polling ..." with:
+where the Metrics Collector persists it. The Dashboard Service obtains
+predictions by calling the ML Service over REST and caches the latest response
+in Redis.
+
+% ================= III-H, Table I =================
+% Replace the "Consumer(s)" column:
+%   api-logs        -> Metrics Collector
+%   api-logs-dlq    -> none (holds rejected messages for inspection)
+%   metrics         -> none yet
+%   alerts          -> none yet
+%   predictions     -> Metrics Collector
+%   service-health  -> none yet
+% and add after the table:
+Topics without a consumer are published for future integrations; the dashboard
+reads its data over REST.
+
+% Also check the last contribution bullets in Section I, which describe
+% predictions being published "for downstream caching": use "for persistence".
+
+% ================= V-A, Table III =================
+% ML language: Python 3.11 -> Python 3.12
+
+% ================= Reference numbers =================
+% The in-text numbers are off by one from the reference list. Use \cite{} keys
+% so they cannot drift again.
+%   Sec. II-A  OpenTelemetry      [5]  -> [4]
+%   Sec. II-B  ARIMA              [6]  -> [5]
+%              gradient boosting  [7]  -> [6]
+%              LSTM               [8]  -> [7]
+%              Shen et al.        [9]  -> [8]
+%   Sec. II-C  statistical        [10] -> [9]
+%              DBSCAN             [11] -> [10]
+%              Isolation Forest   [12] -> [11]
+%              SRE literature     [13] -> [12]
+%   Sec. II-D  alert fatigue      [14] -> [13]
+%              clustering         [15] -> [14]
+%              classification     [16] -> [15]
+%   Sec. IV-B  XGBoost            [7]  -> [6]
+%   Sec. IV-D  Isolation Forest   [12] -> [11]
+%   Sec. VIII  Temporal Fusion Transformer: citation is empty -> [16]
+% Still to check by hand:
+%   - Sec. I cites [4] (the OpenTelemetry specification) for licensing cost,
+%     which it does not support. Find a source or drop the claim.
+%   - Check that the $5,600 per minute figure appears in [2]; it is usually
+%     attributed to Gartner (2014).
+%   - Confirm that [8] and [14] exist with these titles.

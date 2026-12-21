@@ -1,8 +1,12 @@
 """Train the Anomaly Detection module.
 
 Isolation Forest on snapshot features (request metrics, resources, cyclical time).
-Trained on chronological training split, then evaluated against a separate holdout
-test period reporting precision, recall, F1, and false-positive rate against ground-truth labels.
+
+Chronological split: fit (68%) -> validation (12%) -> test (20%). When labels
+exist, ``contamination`` is the grid value with the best F1 on the validation
+slice for a forest fitted on the fit slice only. The deployed forest is then
+refitted on fit + validation, and precision, recall, F1 and false-positive rate
+are reported on the untouched test slice.
 """
 from __future__ import annotations
 
@@ -26,6 +30,9 @@ from app.training import registry
 
 CONTAMINATION_GRID = (0.01, 0.02, 0.03, 0.05, 0.07, 0.10)
 DEFAULT_CONTAMINATION = 0.05
+TEST_FRAC = 0.20
+VAL_FRAC_OF_TRAIN = 0.15
+HYPERPARAMS = dict(n_estimators=200, max_samples="auto", n_jobs=-1, random_state=42)
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +76,31 @@ def _chronological_split(df: pd.DataFrame, test_frac: float = 0.2) -> tuple[pd.D
     return df.iloc[:cut], df.iloc[cut:]
 
 
+def _tune_contamination(train_full: pd.DataFrame) -> tuple[float, float] | None:
+    """(contamination, validation F1) chosen on data the forest never saw.
+
+    Returns None when the validation slice holds no labelled anomaly, because
+    there is then nothing to tune against.
+    """
+    fit_df, val_df = _chronological_split(train_full, test_frac=VAL_FRAC_OF_TRAIN)
+    y_val = val_df["is_anomaly"].to_numpy()
+    if y_val.sum() == 0:
+        return None
+    fit_df, val_df = fit_df.copy(), val_df.copy()
+    impute_with_train_means(fit_df, [val_df], RESOURCE_COLUMNS)
+    scaler = StandardScaler()
+    X_fit = scaler.fit_transform(fit_df[SNAPSHOT_FEATURE_COLUMNS].values)
+    X_val = scaler.transform(val_df[SNAPSHOT_FEATURE_COLUMNS].values)
+
+    scores: list[tuple[float, float]] = []
+    for c in CONTAMINATION_GRID:
+        model = IsolationForest(contamination=c, **HYPERPARAMS).fit(X_fit)
+        preds = (model.predict(X_val) == -1).astype(int)
+        scores.append((float(f1_score(y_val, preds, zero_division=0)), c))
+    best_f1, best_c = max(scores, key=lambda x: x[0])
+    return best_c, best_f1
+
+
 def train(df: pd.DataFrame, model_dir: Path) -> dict:
     engineered = build_snapshot_feature_frame(df)
     engineered = engineered.dropna(
@@ -86,48 +118,31 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
     else:
         engineered["is_anomaly"] = 0
 
-    train_df, test_df = _chronological_split(engineered, test_frac=0.2)
+    train_df, test_df = _chronological_split(engineered, test_frac=TEST_FRAC)
+    tuned = _tune_contamination(train_df)
+
     train_df, test_df = train_df.copy(), test_df.copy()
     impute_with_train_means(train_df, [test_df], RESOURCE_COLUMNS)
 
     X_train = train_df[SNAPSHOT_FEATURE_COLUMNS].values
     X_test = test_df[SNAPSHOT_FEATURE_COLUMNS].values
-    y_train = train_df["is_anomaly"].values
     y_test = test_df["is_anomaly"].values
 
     scaler = StandardScaler()
     X_train_s = scaler.fit_transform(X_train)
     X_test_s = scaler.transform(X_test)
 
-    hyperparams_base = dict(
-        n_estimators=200,
-        max_samples="auto",
-        n_jobs=-1,
-        random_state=42,
-    )
-
-    best_contamination = DEFAULT_CONTAMINATION
-    best_f1 = -1.0
-
-    if y_train.sum() == 0:
+    if tuned is not None:
+        best_contamination = tuned[0]
+    else:
         prev = _previous_contamination(model_dir)
-        if prev is not None:
-            best_contamination = prev
+        best_contamination = prev if prev is not None else DEFAULT_CONTAMINATION
         logger.info(
-            "anomaly: no labels available; using contamination=%s (%s)",
+            "anomaly: no labelled validation anomalies; using contamination=%s (%s)",
             best_contamination, "previous model" if prev is not None else "default",
         )
-    else:
-        for c in CONTAMINATION_GRID:
-            m = IsolationForest(contamination=c, **hyperparams_base)
-            m.fit(X_train_s)
-            preds = (m.predict(X_train_s) == -1).astype(int)
-            f1 = f1_score(y_train, preds, zero_division=0)
-            if f1 > best_f1:
-                best_f1 = f1
-                best_contamination = c
 
-    hyperparams = {**hyperparams_base, "contamination": best_contamination}
+    hyperparams = {**HYPERPARAMS, "contamination": best_contamination}
     model = IsolationForest(**hyperparams)
     model.fit(X_train_s)
 
@@ -136,6 +151,8 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
         "n_train_rows": float(len(train_df)),
         "n_test_rows": float(len(test_df)),
     }
+    if tuned is not None:
+        metrics["validation_f1"] = tuned[1]
 
     # Evaluate on separate chronological holdout period
     if y_test.sum() > 0:

@@ -121,7 +121,7 @@ async def predict_failure(req: FailurePredictionRequest) -> FailurePredictionRes
         history_dicts = [s.model_dump(mode="python") for s in req.history]
         for h in history_dicts:
             h["service_id"] = str(h["service_id"])
-        row = engineer_row(history_dicts)
+        row = engineer_row(history_dicts, columns=bundle["feature_cols"])
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

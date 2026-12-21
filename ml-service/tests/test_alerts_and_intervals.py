@@ -151,6 +151,29 @@ def test_anomaly_label_free_retrain_keeps_previous_contamination(tmp_path, monke
     assert anomaly_train._previous_contamination(tmp_path) is None
 
 
+def test_anomaly_contamination_is_not_tuned_on_fit_rows():
+    """Labels only in the fit slice leave nothing to tune on."""
+    import numpy as np
+    import pandas as pd
+
+    from app.modules.anomaly import train as anomaly_train
+
+    rng = np.random.default_rng(0)
+    n = 1000
+    frame = pd.DataFrame(rng.normal(size=(n, len(anomaly_train.SNAPSHOT_FEATURE_COLUMNS))),
+                         columns=anomaly_train.SNAPSHOT_FEATURE_COLUMNS)
+    frame["window_start"] = pd.date_range("2026-01-01", periods=n, freq="1min", tz="UTC")
+
+    frame["is_anomaly"] = 0
+    frame.loc[:99, "is_anomaly"] = 1  # fit slice only (first 85%)
+    assert anomaly_train._tune_contamination(frame) is None
+
+    frame.loc[900:949, "is_anomaly"] = 1  # now the validation slice has some
+    contamination, f1 = anomaly_train._tune_contamination(frame)
+    assert contamination in anomaly_train.CONTAMINATION_GRID
+    assert 0.0 <= f1 <= 1.0
+
+
 def test_anomaly_score_is_centred_on_the_decision_boundary():
     from app.modules.anomaly.router import _score_to_zero_one
 

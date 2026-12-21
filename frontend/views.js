@@ -25,6 +25,8 @@ function riskChip(level) {
   const k = level || 'low';
   return el('span', { class: `chip sev-${k}` }, icon(k === 'low' ? 'check' : 'alert', 13), `${cap(k)} risk`);
 }
+const breachingNow = (s) => !!(s.breaching && s.failure && s.failure.failure_probability < 0.99);
+const breachChip = () => el('span', { class: 'chip sev-critical' }, icon('alert', 13), 'Breaching now');
 const avatar = (meta) => el('span', { class: 'mono-avatar', style: { '--sc': meta.color }, 'aria-hidden': 'true' }, meta.initials);
 const legend = (items, bars) => el('div', { class: `legend${bars ? ' bars' : ''}` },
   items.map((i) => el('span', { class: 'legend-item' }, el('i', { style: { background: i.color } }), i.name)));
@@ -108,6 +110,7 @@ function narrate(s) {
   const bits = []; let score = 0; let color = 'var(--ink-3)';
   const f = s.failure;
   if (f?.contributing_features?.[0]?.feature === 'ongoing_failure') { bits.push('Failure in progress'); score += 100; color = 'var(--crit)'; }
+  else if (breachingNow(s)) { bits.push('Over an alert threshold now'); score += 80; color = 'var(--crit)'; }
   else if (f && f.risk_level !== 'low') {
     const top = (f.contributing_features || []).filter((c) => c.contribution > 0)[0];
     bits.push(`${fmtPct(f.failure_probability, 0)} chance of failure within ${f.horizon_minutes || 30} min${top ? `, driven by ${featureLabel(top.feature).toLowerCase()}` : ''}`);
@@ -146,11 +149,13 @@ function svcCard(s) {
   spark(w, windowed(s.hist, state.model).slice(-60).map((r) => ({ v: r.n })), color, { zero: true });
   const f = s.failure;
   if (f) {
-    const c = RISK_COLOR[f.risk_level] || 'var(--accent)';
-    card.append(el('div', { class: 'risk-row', title: 'Probability of failure in the next 30 minutes' }, el('span', {}, 'Failure risk'), el('div', { class: 'meter', style: { '--m': c } }, el('i', { style: { width: `${Math.max(2, f.failure_probability * 100)}%` } })), el('strong', { style: { color: 'var(--ink)' } }, fmtPct(f.failure_probability, 0))));
+    const now = breachingNow(s);
+    const c = now ? 'var(--crit)' : RISK_COLOR[f.risk_level] || 'var(--accent)';
+    card.append(el('div', { class: 'risk-row', title: 'Probability of failure in the next 30 minutes' }, el('span', {}, 'Failure risk'), el('div', { class: 'meter', style: { '--m': c } }, el('i', { style: { width: `${now ? 100 : Math.max(2, f.failure_probability * 100)}%` } })), el('strong', { style: { color: 'var(--ink)' } }, now ? 'Now' : fmtPct(f.failure_probability, 0))));
   }
   const flags = el('div', { class: 'svc-flags' }, quiet ? el('span', { class: 'chip', style: { '--c': 'var(--ink-3)' }, title: 'Telemetry of the console polling the gateway; not business traffic' }, icon('monitor', 13), 'Platform · self-traffic') : statusChip(s.status));
-  if (f && f.risk_level !== 'low') flags.append(riskChip(f.risk_level));
+  if (breachingNow(s)) flags.append(breachChip());
+  else if (f && f.risk_level !== 'low') flags.append(riskChip(f.risk_level));
   if (s.anomaly?.is_anomaly) flags.append(el('span', { class: 'chip st-warning', style: { '--c': 'var(--s5)' } }, icon('bolt', 13), 'Anomaly'));
   if (s.alerts.length) flags.append(el('span', { class: 'chip sev-high' }, icon('alert', 13), `${s.alerts.length} alert${s.alerts.length > 1 ? 's' : ''}`));
   card.append(flags);
@@ -276,7 +281,9 @@ function renderServices() {
   // Right column: ML insight
   const f = s.failure;
   const risk = el('div', { class: 'card' }, head('Failure risk', 'Chance of a failure in the next 30 minutes'),
-    f ? [el('div', { class: 'big-risk' }, el('div', { class: 'figure' }, fmtPct(f.failure_probability, 0)), riskChip(f.risk_level), el('div', { class: 'meter', style: { '--m': RISK_COLOR[f.risk_level] || 'var(--accent)', flex: 1 } }, el('i', { style: { width: `${Math.max(2, f.failure_probability * 100)}%` } }))),
+    breachingNow(s) ? [el('div', { class: 'big-risk' }, el('div', { class: 'figure' }, 'Now'), breachChip()),
+      el('div', { class: 'small muted', style: { marginTop: '10px' } }, 'The latest window is over an alert threshold (P99 above 2 s or errors above 10%), so a forecast of the next 30 minutes does not apply.')]
+    : f ? [el('div', { class: 'big-risk' }, el('div', { class: 'figure' }, fmtPct(f.failure_probability, 0)), riskChip(f.risk_level), el('div', { class: 'meter', style: { '--m': RISK_COLOR[f.risk_level] || 'var(--accent)', flex: 1 } }, el('i', { style: { width: `${Math.max(2, f.failure_probability * 100)}%` } }))),
       el('div', { class: 'eyebrow', style: { margin: '14px 0 8px' } }, 'Why — top contributing signals (SHAP)'), shapList(f),
       el('div', { class: 'small muted', style: { marginTop: '10px' } }, `XGBoost · ${f.model_mode || ''} ${f.model_version || ''}`)]
       : el('div', { class: 'empty' }, 'Prediction unavailable'));
@@ -302,11 +309,11 @@ function renderServices() {
 // ─────────────────────────────────────────────────────────────
 // Offline evaluation of the models shipped in the repo (synthetic data; chronological hold-out).
 const MODELS = [
-  { key: 'traffic', name: 'Traffic forecast', algo: 'XGBoost regressor per horizon (15/30/60/360 min)', out: 'Predicted req/min + 90% conformal interval', eval: 'MAPE 7.5–8.6% · interval coverage 0.90–0.92' },
-  { key: 'failure', name: 'Failure prediction', algo: 'XGBoost classifier + SHAP explanations', out: 'P(failure within 30 min) + top drivers', eval: 'ROC-AUC 0.75 · precision 0.78 · recall 0.35 @ 0.70' },
-  { key: 'anomaly', name: 'Anomaly detection', algo: 'Isolation Forest (unsupervised)', out: 'Anomaly score, 0.5 = decision threshold', eval: 'Recall 0.84 · precision 0.47 · false-positive 1.1%' },
+  { key: 'traffic', name: 'Traffic forecast', algo: 'XGBoost regressor per horizon (15/30/60/360 min)', out: 'Predicted req/min + 90% conformal interval', eval: 'MAPE 7.5–8.7% (noise floor 6.5%) · interval coverage 0.90' },
+  { key: 'failure', name: 'Failure prediction', algo: 'XGBoost on level and trend features + SHAP', out: 'P(failure within 30 min) + top drivers', eval: 'Precision 0.79 · recall 0.39 · PR-AUC 0.42 vs 0.10 threshold rule (5 seeds)' },
+  { key: 'anomaly', name: 'Anomaly detection', algo: 'Isolation Forest (unsupervised)', out: 'Anomaly score, 0.5 = decision threshold', eval: 'Recall 0.90 · precision 0.43 · false-positive 1.3% (5 seeds)' },
   { key: 'health', name: 'Health score', algo: 'Weighted composite (rule-based)', out: '0–100 score + component breakdown', eval: 'Deterministic — no learned model' },
-  { key: 'alerts', name: 'Alert prioritisation', algo: 'Random forest on alert outcomes', out: 'Low / Medium / High / Critical + confidence', eval: 'Macro-F1 0.54 vs 0.57 for the rule baseline' },
+  { key: 'alerts', name: 'Alert prioritisation', algo: 'Random forest on alert outcomes', out: 'Low / Medium / High / Critical + confidence', eval: 'Macro-F1 0.64 vs 0.55 for the rule baseline (5 seeds)' },
 ];
 
 function node(ic, title, sub, stat, unit, cls) {
@@ -357,7 +364,7 @@ function renderPipeline() {
 const SCN = [
   { id: 'latency_spike', title: 'Latency spike', cls: 's-warn', ic: 'bolt', desc: 'P99 jumps ×4.5 for 6 min. The anomaly detector flags it; the alerting job opens a latency alert.' },
   { id: 'error_burst', title: 'Error burst', cls: 's-serious', ic: 'alert', desc: '~25% of requests fail for 5 min. An error-rate alert opens and the health score drops.' },
-  { id: 'outage', title: 'Hard outage', cls: 's-crit', ic: 'x', desc: 'Errors and multi-second P99 for 8 min. Critical alert, health → critical, failure risk pinned at 100%.' },
+  { id: 'outage', title: 'Hard outage', cls: 's-crit', ic: 'x', desc: 'Errors and multi-second P99 for 8 min. Critical alert, health → critical. Failure risk reads 100% once it has lasted about 5 minutes.' },
   { id: 'slow_burn', title: 'Slow-burn failure', cls: 's-info', ic: 'chart', desc: 'Degrades for 12 min, then fails. Watch the failure-risk model react to the ramp before the outage lands.' },
 ];
 
@@ -408,7 +415,7 @@ function renderDemo() {
   const impact = tgt && el('div', { class: 'card' }, head(`Impact monitor — ${tgt.meta.pretty}`, 'Last 30 minutes, refreshed with the dashboard'),
     el('div', { class: 'kv-grid', style: { marginBottom: '14px' } },
       el('div', { class: 'kv' }, el('div', { class: 'k' }, 'Health'), el('div', { class: 'v' }, tgt.score != null ? Math.round(tgt.score) : '—', ' ', statusChip(tgt.status))),
-      el('div', { class: 'kv' }, el('div', { class: 'k' }, 'Failure risk'), el('div', { class: 'v' }, tgt.failure ? fmtPct(tgt.failure.failure_probability, 0) : '—')),
+      el('div', { class: 'kv' }, el('div', { class: 'k' }, 'Failure risk'), el('div', { class: 'v' }, breachingNow(tgt) ? breachChip() : tgt.failure ? fmtPct(tgt.failure.failure_probability, 0) : '—')),
       el('div', { class: 'kv' }, el('div', { class: 'k' }, 'P99'), el('div', { class: 'v' }, fmtMs(+tgt.latest.response_time_p99))),
       el('div', { class: 'kv' }, el('div', { class: 'k' }, 'Open alerts'), el('div', { class: 'v' }, tgt.alerts.length))),
     el('div', { class: 'charts-2' },

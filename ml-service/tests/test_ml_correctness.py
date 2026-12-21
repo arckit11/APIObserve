@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sklearn.preprocessing import StandardScaler
 
 from app.features import (
+    FAILURE_FEATURE_COLUMNS,
     FEATURE_COLUMNS,
     SNAPSHOT_FEATURE_COLUMNS,
     build_feature_frame,
@@ -207,6 +208,37 @@ def test_trained_failure_returns_per_prediction_shap():
     assert r.status_code == 200, r.text
     contribs = r.json()["contributing_features"]
     assert 0 < len(contribs) <= 5
-    assert {c["feature"] for c in contribs} <= set(FEATURE_COLUMNS)
+    assert {c["feature"] for c in contribs} <= set(FAILURE_FEATURE_COLUMNS)
     mags = [abs(c["contribution"]) for c in contribs]
     assert mags == sorted(mags, reverse=True)
+
+
+def test_trend_features_match_between_training_and_serving():
+    """The row built at inference equals the same minute built in training."""
+    import pandas as pd
+
+    from app.features import build_feature_frame, engineer_row
+
+    n = 1500
+    start = pd.Timestamp("2026-01-01", tz="UTC")
+    history = [
+        {
+            "service_id": "svc",
+            "window_start": start + pd.Timedelta(minutes=i),
+            "request_count": 100,
+            "rpm": 100.0,
+            "response_time_mean": 50.0,
+            "response_time_p95": 120.0,
+            "response_time_p99": 180.0,
+            # flat, then a ramp over the last ten minutes
+            "error_rate": 0.01 + max(0, i - (n - 10)) * 0.005,
+            "cpu_usage_pct": None,
+            "memory_usage_pct": None,
+        }
+        for i in range(n)
+    ]
+    served = engineer_row(history, columns=FAILURE_FEATURE_COLUMNS)
+    trained = build_feature_frame(pd.DataFrame(history)).iloc[[-1]][FAILURE_FEATURE_COLUMNS]
+    pd.testing.assert_frame_equal(served.reset_index(drop=True), trained.reset_index(drop=True))
+    assert served["error_rate_rise"].iloc[0] > 0.02
+    assert pd.isna(served["cpu_usage_pct_rise"].iloc[0])  # optional, not an error

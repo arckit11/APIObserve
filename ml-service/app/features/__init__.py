@@ -5,7 +5,9 @@ all XGBoost / Random Forest / Isolation Forest models.
 """
 
 from app.features.pipeline import (
+    FAILURE_FEATURE_COLUMNS,
     FEATURE_COLUMNS,
+    OPTIONAL_COLUMNS,
     RESOURCE_COLUMNS,
     SNAPSHOT_FEATURE_COLUMNS,
     SPEC,
@@ -20,7 +22,9 @@ from app.features.pipeline import (
 )
 
 __all__ = [
+    "FAILURE_FEATURE_COLUMNS",
     "FEATURE_COLUMNS",
+    "OPTIONAL_COLUMNS",
     "RESOURCE_COLUMNS",
     "SNAPSHOT_FEATURE_COLUMNS",
     "SPEC",

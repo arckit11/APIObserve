@@ -98,6 +98,11 @@ const FEATURE_LABELS = {
   rpm_rolling_15m: 'Recent traffic (15 m)', hour_sin: 'Time of day', hour_cos: 'Time of day', dow_sin: 'Day of week',
   dow_cos: 'Day of week', ongoing_failure: 'Failure in progress',
 };
+// Trend inputs of the failure model: level over 5 / 15 min, and rise above the last hour.
+for (const base of ['error_rate', 'response_time_p99', 'response_time_mean', 'cpu_usage_pct', 'memory_usage_pct']) {
+  const name = FEATURE_LABELS[base];
+  Object.assign(FEATURE_LABELS, { [`${base}_mean5`]: `${name}, 5 m avg`, [`${base}_mean15`]: `${name}, 15 m avg`, [`${base}_rise`]: `${name} rising` });
+}
 const featureLabel = (f) => FEATURE_LABELS[f] || cap(String(f).replace(/_/g, ' '));
 
 // ─── service metadata (names come from the registry; colour follows the entity) ───
@@ -266,7 +271,9 @@ function buildModel(raw) {
     const hs = h.health || {};
     const status = idle ? 'idle' : (STATUS[hs.status] ? hs.status : 'unknown');
     return {
-      id, meta, idle, status, platform: meta.name === 'gateway-unresolved', latest, hist: rows, score: hs.score ?? null, components: hs.components || {},
+      id, meta, idle, status, platform: meta.name === 'gateway-unresolved',
+      // Over an alert threshold in the latest window: the 30-minute forecast no longer applies.
+      breaching: !idle && (+latest.response_time_p99 > 2000 || +latest.error_rate > 0.10), latest, hist: rows, score: hs.score ?? null, components: hs.components || {},
       forecast: t.forecast && !t.forecast.stale && t.forecast.predicted_rpm != null ? t.forecast : null,
       forecastStale: !!(t.forecast && t.forecast.stale),
       anomaly: p.anomaly || null, failure: p.failure || null,

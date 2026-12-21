@@ -22,6 +22,9 @@ Chronological split: fit (68%) → validation (12%) → test (20%). The
 recall-weighted decision threshold is tuned on validation only; test
 metrics are reported at that threshold, so they are an unbiased estimate.
 
+Features are the sequence features plus the recent level and rise of the
+health signals (``TREND_COLUMNS``).
+
 XGBoost Classifier with ``scale_pos_weight`` = sqrt(|neg| / |pos|) to handle
 the class imbalance introduced by rare failure events.
 """
@@ -32,6 +35,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.metrics import (
+    average_precision_score,
     f1_score,
     fbeta_score,
     precision_score,
@@ -42,8 +46,8 @@ from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 
 from app.features import (
-    FEATURE_COLUMNS,
-    RESOURCE_COLUMNS,
+    FAILURE_FEATURE_COLUMNS,
+    OPTIONAL_COLUMNS,
     build_feature_frame,
     impute_with_train_means,
     required_columns,
@@ -135,7 +139,7 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
 
     n_in_failure = int(engineered["in_failure"].sum())
     engineered = engineered[~engineered["in_failure"]]
-    engineered = engineered.dropna(subset=required_columns(FEATURE_COLUMNS)).reset_index(drop=True)
+    engineered = engineered.dropna(subset=required_columns(FAILURE_FEATURE_COLUMNS)).reset_index(drop=True)
     if engineered.empty:
         raise RuntimeError(
             "No usable rows after feature engineering. Extend the history "
@@ -144,11 +148,11 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
 
     train_full, test_df = _chronological_split(engineered, TEST_FRAC)
     fit_df, val_df = _chronological_split(train_full, VAL_FRAC_OF_TRAIN)
-    impute_with_train_means(fit_df, [val_df, test_df], RESOURCE_COLUMNS)
+    impute_with_train_means(fit_df, [val_df, test_df], OPTIONAL_COLUMNS)
 
-    X_fit = fit_df[FEATURE_COLUMNS].to_numpy(dtype=float)
-    X_val = val_df[FEATURE_COLUMNS].to_numpy(dtype=float)
-    X_test = test_df[FEATURE_COLUMNS].to_numpy(dtype=float)
+    X_fit = fit_df[FAILURE_FEATURE_COLUMNS].to_numpy(dtype=float)
+    X_val = val_df[FAILURE_FEATURE_COLUMNS].to_numpy(dtype=float)
+    X_test = test_df[FAILURE_FEATURE_COLUMNS].to_numpy(dtype=float)
     y_fit = fit_df["failure_target"].to_numpy()
     y_val = val_df["failure_target"].to_numpy()
     y_test = test_df["failure_target"].to_numpy()
@@ -164,14 +168,16 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
     # keeps probabilities usable for threshold tuning.
     scale_pos_weight = float(np.sqrt(n_neg / n_pos))
 
+    # Deliberately shallow and regularised: there are only ~1-2k positive
+    # minutes, and deep trees memorise them.
     hyperparams = dict(
-        n_estimators=800,
-        max_depth=8,
+        n_estimators=200,
+        max_depth=3,
         learning_rate=0.03,
-        subsample=0.85,
+        subsample=0.8,
         colsample_bytree=0.8,
-        min_child_weight=2,
-        gamma=0.1,
+        min_child_weight=10,
+        reg_lambda=5,
         objective="binary:logistic",
         eval_metric="logloss",
         scale_pos_weight=scale_pos_weight,
@@ -199,6 +205,7 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
     }
     if len(np.unique(y_test)) > 1:
         metrics["roc_auc"] = float(roc_auc_score(y_test, proba_test))
+        metrics["pr_auc"] = float(average_precision_score(y_test, proba_test))
     # Pack the threshold with the model so inference uses the tuned cutoff.
     hyperparams["decision_threshold"] = threshold
 
@@ -206,7 +213,7 @@ def train(df: pd.DataFrame, model_dir: Path) -> dict:
         module="failure",
         model=model,
         scaler=scaler,
-        feature_cols=FEATURE_COLUMNS,
+        feature_cols=FAILURE_FEATURE_COLUMNS,
         metrics=metrics,
         hyperparams=hyperparams,
         training_rows=len(fit_df),

@@ -1,0 +1,188 @@
+% Replaces Section VI-A (Experimental Setup) and VI-B (Model Training Results).
+% VI-C and VI-D stay as they are. Needs \usepackage{booktabs}.
+% Every model number comes from results.json (written by evaluate.py).
+
+\subsection{Experimental Setup}
+
+The platform was deployed with Docker Compose on a single host. The model
+results in this section were produced by running the production training code
+on the output of our synthetic generator, without the database or live traffic.
+Each dataset holds 30 days of one-minute metric windows for five services
+(216{,}000 rows). We repeat every experiment with five generator seeds (42--46)
+and report the mean and sample standard deviation.
+
+\textit{Traffic.} Each service has a base load (120--800 requests/min), a daily
+sinusoid that changes in hourly steps, a weekend factor of 0.55, and 8\%
+Gaussian noise. Per-minute error rates and latency percentiles are sampled from
+binomial and log-normal models, so a window with few requests is noisier than a
+busy one. CPU and memory usage are synthetic and rise with load.
+
+\textit{Injected events.} Three kinds of event are injected at random times.
+The rates are per service per day.
+\begin{itemize}
+  \item \textit{Anomalies} (1.0): latency multiplied by 3--6 for 5--19 minutes,
+        with CPU usage raised to at least 75\%.
+  \item \textit{Transient spikes} (1.5): a latency or error-rate breach lasting
+        1--4 minutes. These are labelled as anomalies.
+  \item \textit{Failures} (0.6): error rate of 12--40\% and P99 latency of
+        2.2--6.0~s for 10--24 minutes, with CPU and memory raised to at least
+        90\% and 85\%. With probability 0.7 a failure is preceded by a
+        10--30 minute ramp in latency, error rate and CPU that stays below the
+        failure thresholds.
+\end{itemize}
+On average a dataset contains 147 anomalies, 224 transient spikes and 93
+failures. The precursor ramp was added during development, after a generator
+with only abrupt failures gave the failure classifier no usable signal. We
+report results without it as an ablation.
+
+\textit{Splits.} All splits are chronological. Traffic, failure and anomaly
+models use 68\% of the period for fitting, 12\% for validation and the last
+20\% for testing. The validation slice calibrates the forecast intervals, the
+failure decision threshold and the anomaly contamination. Alert prioritization
+uses an 80/20 split of alerts with no hyperparameter search. Software versions
+were Python~3.12, scikit-learn~1.9.1 and XGBoost~3.4.1.
+
+\subsection{Model Results}
+
+\subsubsection{Traffic forecasting}
+
+Table~\ref{tab:traffic} compares the XGBoost regressors with two naive
+forecasts: persistence (the current value) and the value 24 hours before the
+target. The noise floor is the error of a forecaster that knows the generator's
+noise-free mean, which no model can be expected to beat.
+
+\begin{table}[htbp]
+\caption{Traffic Forecasting Error (MAPE, \%) and Interval Coverage}
+\label{tab:traffic}
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Horizon (min)        & 15    & 30    & 60    & 360   \\
+\midrule
+XGBoost              & 8.3   & 8.7   & 7.5   & 7.7   \\
+Persistence          & 10.6  & 12.0  & 14.9  & 70.9  \\
+Same time, day before& 26.7  & 26.8  & 26.9  & 28.2  \\
+Noise floor          & 6.5   & 6.5   & 6.5   & 6.5   \\
+\midrule
+90\% interval coverage & 0.90 & 0.90 & 0.90 & 0.90 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The model beats both naive forecasts at every horizon and is within 1.0--2.2
+percentage points of the noise floor. The split-conformal intervals reach their
+nominal coverage. The 60- and 360-minute errors are lower than the 15- and
+30-minute errors. This is probably an artefact of the simulator: its daily
+cycle and the time features both use the whole hour, so a target exactly one or
+six hours ahead falls at a known step of the cycle. Real traffic should not be
+expected to behave this way.
+
+\subsubsection{Failure prediction}
+
+The task is to predict whether a failure starts within the next 30 minutes.
+Minutes inside an ongoing failure are excluded, and positives make up 1.5\% of
+test rows. The classifier is a shallow XGBoost model (200 trees of depth 3)
+that sees, in addition to the current minute and traffic lags, the 5- and
+15-minute means of latency, error rate, CPU and memory, and how far each has
+risen above its 60-minute mean. An earlier design with deeper trees and no
+trend features performed markedly worse. The revision was selected by
+precision-recall AUC on five separate generator seeds (100--104); the figures
+below come from seeds 42--46. As a baseline we score each minute by how close it
+already is to the alert thresholds,
+$\max(\mathrm{P99}/2\,\mathrm{s},\;\mathrm{error\ rate}/10\%)$. Both methods
+choose their decision threshold on the validation slice.
+
+\begin{table}[htbp]
+\caption{Failure Prediction on the Test Slice (Mean $\pm$ Std, Five Seeds)}
+\label{tab:failure}
+\centering
+\setlength{\tabcolsep}{2.5pt}
+\footnotesize
+\begin{tabular}{lccccc}
+\toprule
+Method & Precision & Recall & F1 & PR-AUC & ROC-AUC \\
+\midrule
+Threshold baseline  & $.20\pm.05$ & $.29\pm.08$ & $.23\pm.06$ & $.10\pm.05$ & $.70\pm.07$ \\
+XGBoost             & $.79\pm.13$ & $.39\pm.10$ & $.51\pm.09$ & $.42\pm.11$ & $.69\pm.06$ \\
+\quad no CPU/memory & $.76\pm.08$ & $.39\pm.09$ & $.51\pm.08$ & $.43\pm.10$ & $.69\pm.05$ \\
+\quad no precursors & $.01\pm.01$ & $.34\pm.33$ & $.02\pm.02$ & $.01\pm.01$ & $.46\pm.07$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+XGBoost has much higher precision, F1 and precision-recall AUC than the
+baseline, and it is higher on F1 and PR-AUC in all five seeds. Its ROC-AUC is
+no better than the baseline's. ROC-AUC is the chance that a positive minute is
+ranked above a negative one. About half of the positives show no warning sign,
+so any method ranks those at random, which holds ROC-AUC to roughly 0.73 at
+best. With only 1.5\% positives, PR-AUC is the better measure of how many alarms
+are correct.
+Recall is limited by the data: a failure has a precursor ramp with probability
+0.7 and the ramp lasts 20 minutes on average, so only about
+$0.7\times 20/30\approx 47\%$ of positive minutes show any sign of what is
+coming. Without precursor ramps the model performs no better than chance. It
+recognises the gradual degradation that the simulator generates, and we have no
+evidence that it can anticipate abrupt failures.
+
+\subsubsection{Anomaly detection}
+
+The Isolation Forest is fitted without labels. Labels are used only to choose
+the contamination value from $\{0.01, 0.02, 0.03, 0.05, 0.07, 0.10\}$ by F1 on
+the validation slice, using a forest fitted on the preceding data. All five
+seeds selected 0.02. The final forest is then fitted on the fit and validation
+slices together. The baseline flags a minute when it breaches an alert
+threshold (P99 above 2~s or error rate above 10\%).
+
+\begin{table}[htbp]
+\caption{Anomaly Detection on the Test Slice (Mean $\pm$ Std, Five Seeds)}
+\label{tab:anomaly}
+\centering
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccc}
+\toprule
+Method & Precision & Recall & F1 & FPR (\%) \\
+\midrule
+Threshold rule        & $.24\pm.07$ & $.24\pm.04$ & $.24\pm.04$ & $0.9\pm0.3$ \\
+Isolation Forest      & $.43\pm.06$ & $.90\pm.04$ & $.58\pm.06$ & $1.3\pm0.3$ \\
+\quad no CPU/memory   & $.41\pm.06$ & $.85\pm.08$ & $.55\pm.07$ & $1.4\pm0.4$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The forest finds 90\% of anomalous minutes, against 24\% for the threshold
+rule. Fewer than half of its flags match an anomaly label. Of its false
+positives, $66\pm12$\% fall inside injected failures, which are not labelled as
+anomalies and are therefore counted against it.
+
+\subsubsection{Alert prioritization}
+
+Alerts are obtained by replaying the alerting rule over the metrics. Each is
+labelled from what happened after it opened (duration, peak error rate and peak
+latency), and alerts on payment or authentication services are raised one
+level. The model sees only information available when the alert opens. The
+baseline is the hand-written rule the service uses when no model is loaded.
+
+\begin{table}[htbp]
+\caption{Alert Prioritization on Held-Out Alerts (Mean $\pm$ Std, Five Seeds)}
+\label{tab:alerts}
+\centering
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccc}
+\toprule
+Method & Accuracy & Precision & Recall & Macro F1 \\
+\midrule
+Rule baseline & $.76\pm.05$ & --          & --          & $.55\pm.03$ \\
+Random Forest & $.79\pm.04$ & $.65\pm.05$ & $.69\pm.12$ & $.64\pm.06$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The Random Forest has a higher macro F1 than the rule in all five seeds. The
+evidence is limited by sample size: each run trains on about 294 alerts and
+tests on about 74, and the \textit{High} class has only about 11 training
+examples.
+
+\subsubsection{Health scoring}
+
+The health score is a deterministic weighted sum with no ground truth, so we
+report no accuracy figure for it.
