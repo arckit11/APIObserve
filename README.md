@@ -93,6 +93,8 @@ make ps                           # all services Up; kafka-init Exited (0)
 make kafka-topics                 # api-logs, api-logs-dlq, metrics, alerts, predictions, service-health
 ```
 
+If a service fails to start, run `make logs` to follow the container logs. Press Ctrl+C to stop following the logs without stopping the services.
+
 | What | URL |
 |---|---|
 | Dashboard (frontend) | <http://localhost:5173> — `admin` / `admin1234!` |
